@@ -253,6 +253,25 @@ def test_tx_reports_on_gives_last_tx(sim, logs):
     assert "HRRP0" not in rp[1:-1]
 
 
+def test_tx_report_updates_temp_and_volts(sim, logs):
+    """Each transmit report carries the amp's temperature and voltage: the
+    readings follow it without asking the amp anything."""
+    fol = sim.follower("--tx-reports")
+    fol.start()
+    run_for(fol, 1.0)
+    assert fol.status["temp"] == "84F" and fol.status["volts"] == "13.7"
+    sim.set(amp_tx_temp=97, amp_tx_volts="13.2")
+    n = len(sim.amp_cmds())
+    sim.rig_cmd("M USB -1")
+    sim.rig_cmd("T 1")
+    time.sleep(1.0)
+    sim.rig_cmd("T 0")
+    run_for(fol, 1.5)
+    assert fol.status["temp"] == "97F" and fol.status["volts"] == "13.2"
+    assert not any(c.startswith("HRRX") for c in sim.amp_cmds()[n:])
+    fol.stop()
+
+
 def test_tx_reports_off_turns_stray_reports_off(sim, logs):
     fol = sim.follower()
     fol.start()

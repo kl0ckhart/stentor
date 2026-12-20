@@ -31,7 +31,8 @@ What it does
       4. keys the radio for --tune-seconds,
       5. unkeys, restores mode and power, and reads the result ("HRTS;").
   * Shows the amp's keying mode, ATU, temperature and voltage, read at startup,
-    after tunes and after changes - never during operation.
+    after tunes and after changes - never during operation. With the amp's
+    transmit reports on, temperature and voltage also come from each report.
 
   Other programs (Winlink, VARA, a logger) connect to the same rigctld
   (127.0.0.1, --rigctld-port, Hamlib model 2 "NET rigctl").
@@ -50,7 +51,7 @@ Safety notes
   * Every rigctld call has a timeout, and unkeying is retried.
 """
 
-__version__ = "0.8.8"
+__version__ = "0.8.9"
 
 import argparse
 import atexit
@@ -1827,6 +1828,21 @@ class Follower:
         "nb": (lambda r: r.nb(), lambda r, on: r.set_nb(on)),
     }
 
+    def _temp_volts_from(self, rep):
+        """Keep Temp and Volts current from a transmit report (it carries
+        both), without asking the amp anything. The report's temperature has
+        no unit: the one from the amp's last status read is kept."""
+        t, v = rep.get("T", "").strip(), rep.get("V", "").strip().rstrip("Vv")
+        if t.isdigit():
+            old = str(self.status.get("temp") or "")
+            unit = old[-1] if old[-1:] in ("F", "C") else ""
+            self._set(temp=t + unit)
+        try:
+            float(v)
+            self._set(volts=v)
+        except ValueError:
+            pass
+
     def _note_tx(self, mx):
         """Say whether this program had the radio keyed for a transmission the
         amp reported, so one keyed by something else stands out."""
@@ -2158,6 +2174,7 @@ class Follower:
                 rep = parse_hrmx(mx[-1])
                 self._set(last_tx={"time": time.time(), "freq": self.sent_freq,
                                    "report": rep})
+                self._temp_volts_from(rep)
                 log.debug("Last TX: %s", mx[-1])
                 self._note_tx(mx[-1])
             elif (mx and not self.hr.in_tune

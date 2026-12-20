@@ -49,8 +49,12 @@ def watch():
                 print("AMP tuned", flush=True)
             if amp["rp"]:
                 pw = b"00" if r.get("amp_no_power") else b"31"  # e.g. no antenna
-                os.write(m, b"HRMX-P%s-A30-S%d-T  84-K%s-B%s-V13.7V-;\r\n"
-                         % (pw, amp["swr"], MD[amp["md"]].encode(), BN[amp["band"]].encode()))
+                # "amp_tx_temp" / "amp_tx_volts": what the report says after
+                # a transmission (default 84 and 13.7, as HRRX says)
+                os.write(m, b"HRMX-P%s-A30-S%d-T %3d-K%s-B%s-V%sV-;\r\n"
+                         % (pw, amp["swr"], int(r.get("amp_tx_temp", 84)),
+                            MD[amp["md"]].encode(), BN[amp["band"]].encode(),
+                            str(r.get("amp_tx_volts", "13.7")).encode()))
         was = p
         time.sleep(0.05)
 

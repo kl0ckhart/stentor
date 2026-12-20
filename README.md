@@ -1,4 +1,4 @@
-# Stentor (version 0.8.8, beta)
+# Stentor (version 0.8.9, beta)
 
 *Named for Stentor, the herald in Homer's Iliad whose voice was as loud as fifty
 men: the radio's voice, made louder by the Hardrock-50.*
@@ -274,8 +274,9 @@ other programs to Hamlib's **NET rigctl** (model 2) at `127.0.0.1:4532`.
     buttons and **Edit buttons…**. A short transmission (under a second) can be
     missed.
   - **Amplifier:** Mode (OFF, PTT, COR, QRP) and ATU (Bypass, Active) buttons,
-    with the amp's temperature and supply voltage under them. The active setting
-    is green.
+    with the amp's temperature and supply voltage under them (read at Start,
+    after tunes and changes, and from each transmit report when "Amp transmit
+    reports" is on). The active setting is green.
   - **Tuning:** Tune now, the Auto-tune checkbox, the last tune's result, SWR,
     power, band and time ("– (amp ATU bypassed)" while the amp's ATU is
     bypassed), and Last TX (SWR, power, band and time of the last

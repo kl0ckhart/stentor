@@ -3,6 +3,12 @@
 All versions were tested with an Elecraft KX2, a HobbyPCB Hardrock-50 and
 Hamlib 4.7.2 on macOS unless noted.
 
+## 0.8.9
+
+- With the amp's transmit reports on (Last TX), Temp and Volts follow each
+  report the amp sends after a transmission, without asking the amp anything.
+  Before, they were only read at Start, after tunes and after amp changes.
+
 ## 0.8.8
 
 - Filter widths offered are each radio's own: KX2 and KX3 50-950 Hz in 50s,
