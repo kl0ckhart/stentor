@@ -27,7 +27,7 @@ if os.environ.get("FAKE_FAIL"):
     sys.exit(2)
 
 lock = threading.Lock()
-OWN = ("ptt", "mode", "w", "atu", "bw", "count", "menu", "pending", "ATT", "PREAMP", "NB", "vfo", "split", "fb", "conf", "vfo_ops")  # the radio's own state
+OWN = ("ptt", "mode", "w", "atu", "bw", "count", "menu", "pending", "ATT", "PREAMP", "NB", "vfo", "split", "fb", "conf", "vfo_ops", "band_f")  # the radio's own state
 BW = {"PKTUSB": 2800, "USB": 2700, "CW": 400, "AM": 6000, "LSB": 2700, "FM": 9000,
       "RTTY": 300, "PKTLSB": 2800, "CWR": 400, "RTTYR": 300}
 
@@ -36,6 +36,21 @@ def full_scale(f):
     """Watts at RFPOWER 1.0: seen on a KX2 via Hamlib 4.7.2 as 15 W on 80m/20m
     and 12 W on 15m."""
     return 12.0 if f >= 21000000 else 15.0
+
+
+# Where each KX2 band number (BN) starts out; None = a band the KX2 doesn't have.
+KX2_BANDS = [1830000, 3560000, 5371500, 7030000, 10110000, 14060000, 18080000,
+             21060000, 24910000, 28060000, None]
+KX2_EDGES = [1800000, 3500000, 5330000, 7000000, 10100000, 14000000, 18068000,
+             21000000, 24890000, 28000000, 50000000]
+
+
+def band_num(f):
+    n = 0
+    for i, lo in enumerate(KX2_EDGES):
+        if f >= lo:
+            n = i
+    return n
 
 
 def load():
@@ -75,6 +90,15 @@ def raw(text):
             continue
         if c == "FA":
             reply += "FA%011d;" % st["f"]
+            continue
+        if c == "BN":  # KX2 band number: 00 = 160m ... 09 = 10m (no 6m)
+            reply += "BN%02d;" % band_num(st["f"])
+            continue
+        if c.startswith("BN") and c[2:].isdigit():
+            n = int(c[2:])
+            if n < len(KX2_BANDS) and KX2_BANDS[n]:
+                st.setdefault("band_f", {})[str(band_num(st["f"]))] = st["f"]
+                st["f"] = st.get("band_f", {}).get(str(n), KX2_BANDS[n])
             continue
         if c == "NB":  # KX2: NBn; (Hamlib's u NB fails on it, see FAKE_NB_ERR)
             reply += "NB%d;" % st.get("NB", 0)

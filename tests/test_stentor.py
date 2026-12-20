@@ -216,10 +216,23 @@ def test_mode_and_filter(sim, logs):
 
 
 def test_filter_widths():
+    """The KX2's own steps: 50-950 Hz in 50s, then 1000-4000 in 100s."""
     w = core.filter_widths(4000)
-    assert w[:10] == list(range(10, 101, 10))
-    assert w[10:26] == list(range(150, 901, 50))
-    assert w[26] == 1000 and w[-1] == 4000 and len(w) == 57
+    assert w[:19] == list(range(50, 951, 50))
+    assert w[19] == 1000 and w[-1] == 4000 and len(w) == 19 + 31
+
+
+def test_parse_width():
+    assert core.parse_width("2.7000 kHz") == 2700
+    assert core.parse_width("50.0 Hz") == 50
+    assert core.parse_width("ANY") is None
+
+
+def test_kx2_filter_choices(sim, logs):
+    fol = sim.follower()
+    fol.start()
+    assert fol.status["rig_filters"] == core.filter_widths(4000)
+    fol.stop()
 
 
 # ---------------------------------------------------------------- reports
@@ -471,6 +484,31 @@ def test_hr50_on_button_powers_down_before_amp_on(sim, logs):
     fol.stop()
 
 
+def test_hr50_on_sets_the_atu_as_at_start(sim, logs):
+    """HR50 On sets the amp's ATU to the "at Start" setting: Bypass here."""
+    fol = sim.follower("--amp-mode", "cor", "--atu", "bypass",
+                       "--stop-amp-mode", "off", "--stop-atu", "bypass")
+    fol.start()
+    fol.command_button(*HR50_OFF)
+    fol.command_button(*HR50_ON)
+    assert amp_state(sim) == ("HRMD2", "HRAT1")            # COR, ATU still bypassed
+    fol.stop()
+
+
+def test_no_auto_tune_with_the_atu_bypassed(sim, logs):
+    """A band change with the amp's ATU bypassed: no tune, one quiet line."""
+    fol = sim.follower("--amp-mode", "cor", "--atu", "bypass", "--tune-in-data")
+    fol.start()
+    run_for(fol, 1.0)                                    # settled on 20m
+    sim.rig_cmd("F 7030000")
+    run_for(fol, 2.0)
+    assert fol.status["band"] == "40m"
+    assert not any(ln.startswith("HRTU1") for ln in sim.amp_cmds())
+    assert "Not tuning automatically: the amp's ATU is bypassed." in text(logs)
+    assert "Set it to Active first" not in text(logs)
+    fol.stop()
+
+
 def test_hr50_on_with_a_5w_command_still_ends_at_the_limit(sim, logs):
     fol = sim.follower(*AMP_START_STOP)
     fol.start()
@@ -620,4 +658,78 @@ def test_quick_radio_tune_is_caught(sim, logs):
     sim.rig_cmd("T 0")
     run_for(fol, 0.6)
     assert "radio_last_tune" in fol.status
+    fol.stop()
+
+
+def test_ptt_shown_within_a_second(sim, logs):
+    """Keying and unkeying at the radio shows on the PTT button within about
+    a second (Last TX's PTT check), not at the 5 s button read."""
+    fol = sim.follower()
+    fol.start()
+    run_for(fol, 1.0)
+    assert fol.status["controls"]["ptt"] is False
+    sim.rig_cmd("T 1")                                   # keyed at the radio
+    run_for(fol, 1.5)
+    assert fol.status["controls"]["ptt"] is True
+    sim.rig_cmd("T 0")
+    run_for(fol, 1.5)
+    assert fol.status["controls"]["ptt"] is False
+    fol.stop()
+
+
+def test_band_buttons(sim, logs):
+    """Band up/down with the KX2's BN command: back to where it was on a band,
+    skipping a band the radio doesn't have (6m), and wrapping around."""
+    fol = sim.follower()
+    fol.start()
+    fol.band_step(+1)                                    # 20m -> 17m
+    assert core.band_for(sim.read()["f"])[1] == "17m"
+    assert fol.status["freq"] == sim.read()["f"]
+    fol.band_step(-1)                                    # back to where it was
+    assert sim.read()["f"] == 14096500
+    sim.rig_cmd("F 28060000")
+    fol.band_step(+1)                                    # 10m -> no 6m -> 160m
+    assert core.band_for(sim.read()["f"])[1] == "160m"
+    fol.band_step(-1)
+    assert sim.read()["f"] == 28060000
+    assert "band up: 160m" in text(logs) and "band down: 10m" in text(logs)
+    sim.rig_cmd("T 1")
+    fol.band_step(+1)                                    # never while transmitting
+    assert sim.read()["f"] == 28060000 and "while transmitting" in text(logs)
+    sim.rig_cmd("T 0")
+    fol.stop()
+
+
+def test_frequency_outside_the_ham_bands_is_ignored(sim, logs):
+    """Outside the ham bands the amp stays where it was."""
+    fol = sim.follower("--amp-mode", "cor", "--atu", "active")
+    fol.start()
+    run_for(fol, 1.0)
+    n = len(sim.amp_cmds())
+    sim.rig_cmd("F 7400000")
+    run_for(fol, 2.0)
+    assert not any(c.startswith(("HRBN", "FA")) for c in sim.amp_cmds()[n:])
+    assert fol.status["band"] == "20m"
+    assert "outside the HR-50's bands; ignoring" in text(logs)
+    fol.stop()
+
+
+def test_amp_switched_on_after_start(sim, logs):
+    """The HR-50 is off at Start: the radio still goes to the limit, and when
+    the amp is switched on it gets the band, its mode and ATU."""
+    sim.set(amp_powered_off=True, f=7030000)
+    fol = sim.follower(*AMP_START_STOP)
+    fol.start()
+    assert "doesn't answer: is it switched on?" in text(logs)
+    assert sim.read()["w"] == 1.0                        # held at the limit
+    run_for(fol, 4.0)
+    assert fol.status["amp_ok"] is False
+    n = len(sim.amp_cmds())
+    sim.set(amp_powered_off=False)                       # switched on
+    run_for(fol, 5.0)
+    new = sim.amp_cmds()[n:]
+    assert "The HR-50 answers now" in text(logs)
+    assert "HRBN7" in new and "HRMD2" in new and "HRAT2" in new
+    assert fol.status["amp_ok"] is True and fol.status["band"] == "40m"
+    assert sim.read()["w"] == 1.0
     fol.stop()

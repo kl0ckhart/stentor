@@ -5,6 +5,8 @@ stdout ("AMP got X"). Reads the radio's PTT and mode from state.json: keyed in a
 data mode means no RF (the amp keeps answering and stays armed). State
 "amp_deaf_md": true makes it ignore HRMD set commands. "front_md": [n, mode]
 changes the mode as if from the amp's front panel (once per new n).
+"amp_powered_off": true makes it hear nothing, as an HR-50 switched off while
+its USB port is still there; switched on again it remembers its mode (COR).
 """
 import json
 import os
@@ -63,6 +65,8 @@ while True:
     cmd, buf = buf.decode().strip(), b""
     if not cmd:
         continue
+    if rs().get("amp_powered_off"):
+        continue  # switched off: the USB port is there, the amp isn't
     print("AMP got", cmd, flush=True)
     if cmd == "HRTU1":
         amp["armed"] = 1

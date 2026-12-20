@@ -3,6 +3,63 @@
 All versions were tested with an Elecraft KX2, a HobbyPCB Hardrock-50 and
 Hamlib 4.7.2 on macOS unless noted.
 
+## 0.8.8
+
+- Filter widths offered are each radio's own: KX2 and KX3 50-950 Hz in 50s,
+  then 1000-4000 Hz in 100s (it was 10-100 Hz in 10s, which the KX2 doesn't
+  have); other radios, Hamlib's list for the mode (IC-705 CW: 250, 500,
+  1200 Hz). The list follows the mode.
+- Frequencies outside the ham bands leave the amp where it was again, as
+  before 0.8.6. A local add-on file (stentor_local.py, not part of Stentor)
+  can change that; see the comment near the top of stentor.py.
+
+## 0.8.7
+
+- An experiment with frequencies outside the ham bands (taken out in 0.8.8).
+- An HR-50 that doesn't answer at Start (switched off) is looked for every
+  3 seconds; when it answers it gets the band, its mode and ATU, and its
+  reports setting. Until then the radio stays at or below the power limit.
+- Simulated KX3, IC-705 and FTX-1 radios, run through the real `rigctld`
+  (tests/test_radios.py). What they found:
+  - FTX-1: power is now read and set with its own PC command in watts;
+    Hamlib's 100 W scale read 1 W as 10 W, and the amp was never set to COR.
+  - Only the usual HF modes get a mode button (the FTX-1 lists 30 modes).
+
+## 0.8.6
+
+- An experiment with frequencies outside the ham bands (taken out in 0.8.8).
+
+## 0.8.5
+
+- The amp's ATU is bypassed by default, for an external tuner. The setting
+  "Amp ATU at Start" is now "Amp ATU at Start and HR50 On": HR50 On sets the
+  ATU to it (it used to always set Active). Saved settings keep their value.
+- With the amp OFF or its ATU bypassed, a band change logs "Not tuning
+  automatically: ..." once, instead of a warning. Tune now still explains why
+  it won't tune.
+
+## 0.8.4
+
+- The amp's Last Tune shows "– (amp ATU bypassed)" while its ATU is bypassed
+  (Bypass, or HR50 Off), instead of an old result. The result comes back when
+  the ATU is active again.
+
+## 0.8.3
+
+- Band ▼ and ▲ buttons in the Radio section, with the band shown between them.
+  On the KX2 they use its BN command, so each band comes back where you left
+  it, and a band the radio doesn't have (6m) is skipped. Refused while
+  transmitting or tuning.
+- Mode buttons in place of the mode dropdown: the radio's own modes, five to
+  a row, the current one green. PKTUSB and PKTLSB are shown as PKT-U and PKT-L.
+
+## 0.8.2
+
+- The PTT button now lights and goes out within about a second of the radio
+  keying or unkeying (it could lag up to 5 seconds). It uses the once-a-second
+  transmit check Stentor already makes, so the radio gets no extra questions.
+- README: notes that Stentor is a personal tool shared as is.
+
 ## 0.8.1
 
 - Tune KX2: a quick tune (under a second, e.g. with a stored match) is no longer

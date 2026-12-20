@@ -71,7 +71,7 @@ SECTIONS = [
         ("max_power", "Radio power limit with amp (W)", "float", None),
         ("amp_mode", "Amp mode at Start (after radio cmds)", "choice",
          ["leave alone", "OFF", "PTT", "COR", "QRP"]),
-        ("atu", "Amp ATU at Start", "choice", ["leave alone", "Bypass", "Active"]),
+        ("atu", "Amp ATU at Start and HR50 On", "choice", ["leave alone", "Bypass", "Active"]),
         ("stop_amp_mode", "Amp mode at Stop (before radio cmds)", "choice",
          ["leave alone", "OFF", "PTT", "COR", "QRP"]),
         ("stop_atu", "Amp ATU at Stop", "choice", ["leave alone", "Bypass", "Active"]),
@@ -92,6 +92,26 @@ SECTIONS = [
 ]
 # Left and right columns of the Settings window.
 COLUMNS = [["Radio", "rigctld"], ["Amplifier", "Tuning", "Window"]]
+
+# Mode buttons before the radio has listed its own (rigctld's list for a KX2).
+DEFAULT_MODES = ["CW", "CWR", "USB", "LSB", "PKTUSB", "PKTLSB", "RTTY", "RTTYR",
+                 "AM", "FM"]
+MODE_LABELS = {"PKTUSB": "PKT-U", "PKTLSB": "PKT-L"}  # to fit; others as Hamlib names them
+MODES_PER_ROW = 5
+
+
+def ordered_modes(modes):
+    """The radio's modes that get a button, in a steady order (rigctld lists
+    the KX2's as AM CW USB LSB RTTY FM ...): the usual HF modes in
+    DEFAULT_MODES, as far as the radio has them. Hamlib lists 30 for the
+    FTX-1 and 14 for the IC-705 (D-STAR, WFM, C4FM...): those get no button."""
+    rank = {m: i for i, m in enumerate(DEFAULT_MODES)}
+    usual = sorted((m for m in modes if m in rank), key=rank.get)
+    return usual or list(modes)[:len(DEFAULT_MODES)]
+# A local add-on (stentor_local.py, see stentor.py) may add settings to the
+# Amplifier section.
+if core.ADDON and getattr(core.ADDON, "SETTINGS", None):
+    dict(SECTIONS)["Amplifier"].extend(core.ADDON.SETTINGS)
 FIELDS = [f for _, fields in SECTIONS for f in fields]
 
 
@@ -109,8 +129,10 @@ GUI_DEFAULTS = {"baud": 19200, "settle": 0.5, "poll": 0.5, "radio_port": "",
                 "port": "", "show_log": True, "window_width": 730,
                 "rigctld_verbose": 0, "show_rigctld": True,
                 "window_pos": None, "tune_in_data": "no",
-                "amp_mode": "COR", "atu": "Active",
+                "amp_mode": "COR", "atu": "Bypass",
                 "stop_amp_mode": "OFF", "stop_atu": "Bypass"}
+if core.ADDON and getattr(core.ADDON, "DEFAULTS", None):
+    GUI_DEFAULTS.update(core.ADDON.DEFAULTS)
 
 
 def default_settings():
@@ -298,6 +320,8 @@ class Worker(threading.Thread):
                         self.fol.set_rig_bw(value)
                     elif name == "rig_button":
                         self.fol.rig_button(value)
+                    elif name == "band":
+                        self.fol.band_step(value)
                     elif name == "cmd_button":
                         self.fol.command_button(*value)
                 except Exception as e:
@@ -451,13 +475,16 @@ class App:
         radio.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
         rf = ttk.Frame(radio)
         rf.pack(fill="x")
-        ttk.Label(rf, text="Mode").grid(row=0, column=0, sticky="w", padx=6, pady=4)
-        self.rmode_var = tk.StringVar(value="")
-        self.rmode_box = ttk.Combobox(rf, textvariable=self.rmode_var, width=9,
-                                      state="disabled", values=[])
-        self.rmode_box.grid(row=0, column=1, sticky="w", padx=2, pady=4)
-        self.rmode_box.bind("<<ComboboxSelected>>",
-                            lambda e: self.send("rig_mode", self.rmode_var.get()))
+        # Band down / the band it's on / band up, as the radio's band keys.
+        ttk.Label(rf, text="Band").grid(row=0, column=0, sticky="w", padx=6, pady=4)
+        bf = ttk.Frame(rf)
+        bf.grid(row=0, column=1, sticky="w", padx=2, pady=4)
+        self.band_btns = [FlatButton(bf, "▼", lambda: self.send("band", -1)),
+                          FlatButton(bf, "▲", lambda: self.send("band", +1))]
+        self.band_btns[0].pack(side="left")
+        self.band_lbl = ttk.Label(bf, text="–", width=5, anchor="center")
+        self.band_lbl.pack(side="left", padx=4)
+        self.band_btns[1].pack(side="left")
         ttk.Label(rf, text="Filter").grid(row=1, column=0, sticky="w", padx=6, pady=4)
         ff = ttk.Frame(rf)
         ff.grid(row=1, column=1, sticky="w", padx=2, pady=4)
@@ -477,6 +504,11 @@ class App:
         self.rtune_btn = FlatButton(rf, "Tune %s" % self.rig_short(),
                                     lambda: self.send("radio_tune"))
         self.rtune_btn.grid(row=0, column=2, rowspan=2, sticky="e", padx=6)
+        # The radio's modes as buttons (its own list once it's running).
+        self.rmode_frame = ttk.Frame(radio)
+        self.rmode_frame.pack(fill="x", padx=4, pady=(0, 2))
+        self.rmode_btns = {}
+        self.make_mode_buttons(self.settings.get("rig_modes") or DEFAULT_MODES)
         rl = ttk.Frame(radio)
         rl.pack(fill="x")
         ttk.Label(rl, text="Last Tune:").grid(row=0, column=0, sticky="nw", padx=6)
@@ -631,11 +663,31 @@ class App:
         return "–" if self.settings.get("tx_reports") == "yes" else "– (reports off in Settings)"
 
     def filter_values(self):
+        """The radio's filter widths for its mode (from Stentor once it's
+        running), else the KX2's steps."""
+        got = (getattr(self, "last_status", None) or {}).get("rig_filters")
+        if got:
+            return [str(w) for w in got]
         try:
             top = int(self.settings.get("filter_top") or 4000)
         except (TypeError, ValueError):
             top = 4000
         return [str(w) for w in core.filter_widths(top)]
+
+    def make_mode_buttons(self, modes):
+        """One button per mode, MODES_PER_ROW to a row."""
+        for b in self.rmode_btns.values():
+            b.destroy()
+        self.rmode_btns = {}
+        for i, m in enumerate(ordered_modes(modes)):
+            b = FlatButton(self.rmode_frame, MODE_LABELS.get(m, m),
+                           lambda m=m: self.send("rig_mode", m))
+            b.grid(row=i // MODES_PER_ROW, column=i % MODES_PER_ROW, padx=2,
+                   pady=2, sticky="ew")
+            b.set_enabled(False)
+            self.rmode_btns[m] = b
+        for c in range(MODES_PER_ROW):
+            self.rmode_frame.columnconfigure(c, weight=1, uniform="rm")
 
     def pick_bw(self, _e=None):
         try:
@@ -667,8 +719,12 @@ class App:
             b.set_enabled(amp_ok)
             b.set_selected(run and st.get("atu") == name)
         rig_ok = run and not busy and bool(st.get("rig_ok"))
-        for box in (self.rmode_box, self.bw_box):
-            box.configure(state="readonly" if rig_ok else "disabled")
+        self.bw_box.configure(state="readonly" if rig_ok else "disabled")
+        for b in self.band_btns:
+            b.set_enabled(rig_ok and not keyed_now)
+        for m, b in self.rmode_btns.items():
+            b.set_enabled(rig_ok and not keyed_now)
+            b.set_selected(run and st.get("rig_mode") == m)
         c = st.get("controls") or {}
         keyed = bool(c.get("ptt"))
         dead = st.get("dead_controls") or ()
@@ -1037,11 +1093,16 @@ class App:
 
     def show_status(self, st):
         self.freq_lbl.configure(text=fmt_freq(st.get("freq")))
-        modes = st.get("rig_modes") or []
-        if list(self.rmode_box.cget("values") or ()) != modes:
-            self.rmode_box.configure(values=modes)
-        if st.get("rig_mode") and self.rmode_var.get() != st["rig_mode"]:
-            self.rmode_var.set(st["rig_mode"])
+        modes = ordered_modes(st.get("rig_modes") or [])
+        if modes and modes != list(self.rmode_btns):
+            self.make_mode_buttons(modes)
+            self.settings["rig_modes"] = modes
+            save_settings(self.settings)
+        band = core.band_for(st["freq"])[1] if st.get("freq") else None
+        self.band_lbl.configure(text=band or "–")
+        vals = self.filter_values()
+        if list(self.bw_box.cget("values") or ()) != vals:
+            self.bw_box.configure(values=vals)
         bw = st.get("rig_bw")
         if bw and self.bw_var.get() != str(bw):
             self.bw_var.set(str(bw))
@@ -1070,7 +1131,11 @@ class App:
                     time.strftime("%H:%M:%S", time.localtime(r["time"]))),
                     foreground=meter_color(r.get("swr")))
         lt = st.get("last_tune")
-        if lt:
+        if self.running and st.get("atu") == "BYPASS":
+            # A tune result means nothing while the amp's ATU is out of line.
+            self.lasttune_lbl.configure(text="– (amp ATU bypassed)",
+                                        foreground="")
+        elif lt:
             band = core.band_for(lt["freq"])[1] if lt.get("freq") else None
             text = "%s, %s  %s%s" % (
                 short_result(lt["result"]), fmt_report(lt["report"], short=True),

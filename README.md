@@ -1,4 +1,4 @@
-# Stentor (version 0.8.1, beta)
+# Stentor (version 0.8.8, beta)
 
 *Named for Stentor, the herald in Homer's Iliad whose voice was as loud as fifty
 men: the radio's voice, made louder by the Hardrock-50.*
@@ -26,8 +26,8 @@ Makes a HobbyPCB Hardrock-50 follow an Elecraft KX2 (or another radio Hamlib
 supports) through Hamlib's `rigctld`; no Flrig is needed. The program starts
 `rigctld` for the radio, switches the amp to the new band when you change bands,
 and can tune the amp's ATU. A window (`stentor_gui.py`) shows the frequency, the
-radio's mode and filter (both changeable from dropdowns) and the amp's status,
-with buttons for the amp's mode, ATU and tuning.
+radio's band and mode (with buttons to change them), its filter (a dropdown)
+and the amp's status, with buttons for the amp's mode, ATU and tuning.
 
 - **It runs `rigctld` for you,** starting it at Start and stopping it at Stop.
   If a `rigctld` is already running on the port, it uses that one and leaves it
@@ -62,6 +62,14 @@ automated test suite (see Tests) built from that radio's and amp's replies.
 - The double-click app made by `make_app.sh`, on macOS and on Linux.
 - Linux (Ubuntu) in general, and any radio other than the KX2.
 
+**Simulated, not on real radios:** the KX3, IC-705 and FTX-1 (Field Head),
+each through the real `rigctld` of Hamlib 4.7.2 against a simulated radio that
+speaks the radio's own CAT commands (see Tests). Start, the power limit, band
+following, tunes, PTT, mode buttons, controls and band buttons all pass for
+each. A simulator is only as good as what it was
+written from (the radios' CAT references and Hamlib's source), so check on the
+real radio the first time.
+
 **Check on the radio the first time:** after Start, the KX2 should show its
 internal ATU off and 1 W; after Stop, ATU on and 5 W. The program sends these
 with rigctld's raw-command feature (`W`), and doesn't take its word for it: it
@@ -73,10 +81,15 @@ reads at or below the limit.
 
 - **Start, in this order:** starts `rigctld`; sends your Start commands to the
   radio; checks the power and turns it down to the limit if needed; then sets
-  the amp to COR with the ATU active (in the window, by default). The amp is set
+  the amp to COR with its ATU bypassed (in the window, by default; set "Amp
+  ATU at Start and HR50 On" to Active to use the HR-50's tuner). The amp is set
   to COR or PTT only if the radio is at or below the power limit.
 - **Follows the radio.** When the frequency has been still for the settle time,
-  it sends the amp the frequency and, on a band change, the band.
+  it sends the amp the frequency and, on a band change, the band. Off the ham
+  bands the amp is left where it was.
+- **An HR-50 switched on after Start is found:** Stentor asks it every 3
+  seconds and sets it up when it answers. Until then the radio stays at or
+  below the power limit, since an HR-50 comes on in the mode it had.
 - **Tunes on a band change:** AM at 1 W, the amp armed with `HRTU1;`, keyed for
   up to 3 seconds, then the radio's mode and power put back. Not on 30m, not in
   data modes, and not on the first frequency at Start. **Tune now** tunes on
@@ -84,10 +97,16 @@ reads at or below the limit.
 - **Reports tune results honestly:** SWR and output power after a tune, "NOT
   matched" above 2.0:1, and "NOT tuned" if the amp never went into transmit. If
   the amp is left armed, it warns you.
-- **Radio mode and filter from the window.** The mode list is the radio's own,
-  as Hamlib reports it. Filter widths: 10–100 Hz in steps of 10, 150–900 in
-  steps of 50, then every 100 Hz up to 4000 (Settings → "Widest filter
-  offered"). Changing the mode leaves the filter to the radio, which remembers
+- **Radio band, mode and filter from the window.** Band ▼ and ▲ step through
+  the radio's bands as its own band keys do, back to where it was on each band
+  (Elecraft: its BN command, skipping bands the radio doesn't have; other
+  radios: Hamlib's band up/down, where rigctld offers it). Not while
+  transmitting or tuning; the amp follows and auto-tunes as for any band
+  change. The mode buttons are the radio's own modes, as Hamlib names them
+  (PKT-U and PKT-L are PKTUSB and PKTLSB). Filter widths are the radio's own: on the KX2
+  and KX3, 50–950 Hz in steps of 50, then every 100 Hz up to 4000 (Settings →
+  "Widest filter offered"); on other radios, Hamlib's list for the mode (for
+  the IC-705 in CW: 250, 500 and 1200 Hz). Changing the mode leaves the filter to the radio, which remembers
   one per mode; if the radio can't do a width, it picks the nearest one it can
   and the window shows that. Changes made on the radio itself show up within a
   second. A tune puts back the mode and filter it found.
@@ -114,8 +133,9 @@ reads at or below the limit.
   - **Amp –** (DATA, CW): sends the commands, then turns the radio back down to
     the limit if they set it higher (unless the amp is bypassed).
   - **Amp On** (HR50 On): sends the commands, brings the radio to the limit, and
-    only then sets the amp to COR (PTT if that's your Start mode) and the ATU
-    active. If the power can't be confirmed, the amp is left alone.
+    only then sets the amp to COR (PTT if that's your Start mode) and its ATU
+    as at Start (Bypass by default). If the power can't be confirmed, the amp is
+    left alone.
   - **Amp Off** (HR50 Off): sets the amp to OFF and the ATU to bypass first; only
     if the amp confirms OFF are the commands sent (HR50 Off's sets 5 W), and the
     radio is then left at that power.
@@ -246,8 +266,9 @@ other programs to Hamlib's **NET rigctl** (model 2) at `127.0.0.1:4532`.
 - **Frequency**, in Arial 24 bold.
 - **Radio** on the left and **Amplifier** with **Amp tuning** under it on the right,
   the same width.
-  - **Radio:** Mode and Filter (Hz) dropdowns (grayed out while stopped or
-    tuning), the radio's power and limit, **Tune KX2**, the radio's **Last Tune**
+  - **Radio:** Band ▼/▲ with the band it's on, the Filter (Hz) dropdown,
+    the mode buttons (the radio's mode green; all grayed out while stopped,
+    tuning or transmitting), the radio's power and limit, **Tune KX2**, the radio's **Last Tune**
     and **Last TX** (its own power and SWR meters, read once a second while it
     transmits; orange above 2:1, red above 3:1), the radio buttons, your own
     buttons and **Edit buttons…**. A short transmission (under a second) can be
@@ -256,7 +277,8 @@ other programs to Hamlib's **NET rigctl** (model 2) at `127.0.0.1:4532`.
     with the amp's temperature and supply voltage under them. The active setting
     is green.
   - **Tuning:** Tune now, the Auto-tune checkbox, the last tune's result, SWR,
-    power, band and time, and Last TX (SWR, power, band and time of the last
+    power, band and time ("– (amp ATU bypassed)" while the amp's ATU is
+    bypassed), and Last TX (SWR, power, band and time of the last
     transmission, when the reports are on). SWR above 2.0:1 shows orange, above
     3:1 red.
 - **Log** (optional), newest line at the top. "Show every command and reply"
@@ -346,6 +368,24 @@ these together.
   started in its own session, so it keeps running until Stentor has unkeyed the
   radio and sent its Stop settings, and only then is stopped.
 
+**Other radios (found by simulating them through the real Hamlib 4.7.2)**
+
+- **KX2 and KX3: Hamlib takes the power scale from the band the radio says
+  it's on** (`BN`), not from the frequency. With a KXPA100 connected it uses a
+  110 W scale.
+- **FTX-1: Hamlib gives a 100 W scale** (`\power2mW`) but sets and reads the
+  power against the Field Head's 6 W (battery) or 10 W (12 V). 1 W would read
+  as 10 W, so Stentor reads and sets the FTX-1's power with its own `PC`
+  command, in watts. Its lowest power is 0.5 W.
+- **IC-705: the power is set in steps of 1/255 of 10 W,** so 1 W reads as
+  0.98 W. Off its transmit ranges Hamlib falls back to a 100 W scale. Hamlib can't read its VFO (A/B); Stentor
+  stops asking after the first try.
+- **The FTX-1 and IC-705 list many modes** (C4FM, D-STAR, WFM...): only the
+  usual HF modes get a button.
+- **A raw command that sends no reply** (e.g. setting the power) makes
+  `rigctld` wait one of the radio's timeouts (1 s on the KX2, 2 s on the FTX-1)
+  before it answers. Stentor only does this at Start, tunes and Stop.
+
 **The Hardrock-50**
 
 - **It can't tune while it's OFF:** it never goes into transmit, and is left
@@ -383,7 +423,7 @@ these together.
 | `--radio-start-cmd` | Raw radio commands at Start, before the power check (no spaces) |
 | `--radio-stop-cmd` | Raw radio commands at Stop; not sent if the amp didn't confirm `--stop-amp-mode` |
 | `--amp-mode` | Amp keying mode at Start: `off`, `ptt`, `cor`, `qrp` |
-| `--atu` | Amp ATU at Start: `bypass` or `active` |
+| `--atu` | Amp ATU at Start and HR50 On: `bypass` or `active` |
 | `--stop-amp-mode` | Amp keying mode at Stop, before the Stop commands |
 | `--stop-atu` | Amp ATU at Stop |
 | `--set-only` | With `--amp-mode`/`--atu`: set them and exit |
@@ -440,6 +480,13 @@ cd ~/stentor && ~/stentor/venv/bin/python -m pytest -q tests
 It takes about two and a half minutes, and needs no radio or amp. The
 program's waits for real hardware run 4 times faster in the tests
 (`STENTOR_TEST_SPEED=1` for full length).
+
+`tests/test_radios.py` also runs Stentor through the **real `rigctld`**
+against simulated KX2, KX3, IC-705 and FTX-1 radios (`tests/radios/`), which
+speak each radio's own CAT commands (Elecraft, Icom CI-V, Yaesu), so Hamlib's
+own code for each radio is what's tested. It needs Hamlib built in
+`$HAMLIB_PREFIX` (`bin/rigctld`, `lib/`) and is skipped otherwise; it takes
+about five minutes.
 
 ## Uninstall
 

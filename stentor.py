@@ -50,7 +50,7 @@ Safety notes
   * Every rigctld call has a timeout, and unkeying is retried.
 """
 
-__version__ = "0.8.1"
+__version__ = "0.8.8"
 
 import argparse
 import atexit
@@ -77,7 +77,8 @@ log = logging.getLogger("stentor")
 rig_log = logging.getLogger("stentor.rigctld")  # rigctld's own output
 
 # (HRBN number, name, low Hz, high Hz) - US amateur band edges.
-# A VFO outside every band is ignored and the amp is left where it was.
+# A VFO outside every band is ignored and the amp is left where it was (unless
+# a local add-on says otherwise; see ADDON).
 BANDS = [
     (10, "160m", 1_800_000, 2_000_000),
     (9, "80m", 3_500_000, 4_000_000),
@@ -97,6 +98,7 @@ BANDS = [
 # won't tune here unless the amp is bypassed (OFF) or in QRP mode.
 LOW_POWER_SEGMENTS = [(5_351_500, 5_366_500, "60m 5351.5-5366.5 kHz segment (9.15 W ERP limit)")]
 AMP_NOT_AMPLIFYING = ("OFF", "QRP")
+AMP_PROBE_EVERY = 3.0  # s between "is the HR-50 on yet?" questions
 
 
 def low_power_segment(freq_hz):
@@ -107,10 +109,23 @@ def low_power_segment(freq_hz):
 
 
 def band_for(freq_hz):
+    """The amateur band the frequency is in: (HRBN number, name), or (None, None)."""
     for num, name, lo, hi in BANDS:
         if lo <= freq_hz <= hi:
             return num, name
     return None, None
+
+
+# An optional local add-on, stentor_local.py next to this file, can handle
+# frequencies outside the ham bands; it is not part of Stentor. It may give:
+#   add_arguments(parser)                 extra command-line options
+#   SETTINGS, DEFAULTS                    extra window settings (Amplifier)
+#   amp_band(args, freq, bands)           (HRBN, name, in a ham band?) or None
+#   power_scale_at(freq, bands)           (HRBN, Hz to ask the scale at) or None
+try:
+    import stentor_local as ADDON
+except ImportError:
+    ADDON = None
 
 
 # --------------------------------------------------------------------------
@@ -398,6 +413,7 @@ class Rigctld:
         self._ptt_seen = (None, 0.0)    # last PTT read, and when
         self.keyed_seen_at = 0.0        # last time any PTT read said keyed
         self._caps = None
+        self._filters = {}
 
     def _connect(self):
         self.sock = socket.create_connection((self.host, self.port), self.timeout)
@@ -553,13 +569,32 @@ class Rigctld:
         """rigctld's capability list for the radio, as {"mode list": "...",
         "model name": "KX2", "mfg name": "Elecraft", ...}. Read once."""
         if self._caps is None:
-            caps = {}
+            caps, filters, in_filters = {}, {}, False
             for ln in self.cmd("\\dump_caps"):
                 if ":" in ln:
                     k, v = ln.split(":", 1)
-                    caps.setdefault(k.strip().lower(), v.strip())
+                    key = k.strip().lower()
+                    if key == "filters":
+                        in_filters = True
+                        continue
+                    if in_filters:
+                        w = parse_width(k)
+                        if w is None and key != "any":
+                            in_filters = False     # past the filter list
+                        else:
+                            for m in v.split():
+                                filters.setdefault(m, set()).add(w)
+                            continue
+                    caps.setdefault(key, v.strip())
             self._caps = caps
+            self._filters = filters
         return self._caps
+
+    def filters(self, mode):
+        """Hamlib's filter widths for a mode (Hz, narrowest first); [] if it
+        lists none. ("ANY" - any width - is left out.)"""
+        self.caps()
+        return sorted(w for w in self._filters.get(mode, ()) if w)
 
     def _elecraft(self):
         return self.radio_name()[0].lower().startswith("elecraft")
@@ -592,6 +627,20 @@ class Rigctld:
     def modes(self):
         return self.caps().get("mode list", "").split()
 
+    def vfo_ops(self):
+        return self.caps().get("vfo ops", "").split()
+
+    def band_number(self):
+        """Elecraft band number (BN): 00 = 160m, 01 = 80m ... 09 = 10m, 10 = 6m."""
+        reply = self.raw("BN;")
+        m = re.match(r"BN(\d+)", reply)
+        if not m:
+            raise RigError("unexpected BN reply %r" % reply)
+        return int(m.group(1))
+
+    def set_band_number(self, n):
+        self.raw("BN%02d;" % n)
+
     def radio_name(self):
         """("Elecraft", "KX2"), or ("", "") if rigctld doesn't say."""
         c = self.caps()
@@ -614,25 +663,55 @@ class Rigctld:
         seen, when = self._mode_seen
         mode = seen if seen and time.time() - when < 5 else self.mode()
         f = self.freq(max_age=freq_age)
-        key = (mode, band_for(f)[0])
+        band = band_for(f)[0]
+        at = f
+        if band is None and ADDON and hasattr(ADDON, "power_scale_at"):
+            r = ADDON.power_scale_at(f, BANDS)
+            if r:
+                band, at = r
+        key = (mode, band if band is not None else f)
         if key not in self._wpl:
             v = float(self._value(self.cmd("\\power2mW 1.0 %d %s"
-                                           % (f, mode)))) / 1000.0
+                                           % (at, mode)))) / 1000.0
             if v <= 0:
                 raise RigError("rigctld gave no power scale (\\power2mW)")
             self._wpl[key] = v
         return self._wpl[key]
 
+    def _ftx1(self):
+        return self.radio_name() == ("Yaesu", "FTX-1")
+
+    def _ftx1_power(self):
+        """FTX-1: watts from its own PC command (PC1005 = 5 W, PC10.5 = 0.5 W;
+        PC2 = with the SPA-1). Hamlib 4.7.2 gives the FTX-1 a 100 W scale
+        (\\power2mW) but sets and reads levels against the head's 6 or 10 W,
+        so 1 W would read as 10 W."""
+        r = self.raw("PC;")
+        m = re.match(r"PC([12])(\d+(?:\.\d+)?)", r)
+        if not m:
+            raise RigError("unexpected PC reply %r" % r)
+        return m.group(1), float(m.group(2))
+
     def power(self, freq_age=0.0):
+        if self._ftx1():
+            return self._ftx1_power()[1]
         level = float(self._value(self.cmd("l RFPOWER")))
         return round(level * self._watts_per_level(freq_age), 2)
 
     def set_power(self, w):
         """Set the power, rounding down, then read it back: raises RigError if
         the radio ends up more than 0.05 W above what was asked."""
-        frac = math.floor(w / self._watts_per_level() * 10000) / 10000.0
-        frac = max(0.0, min(1.0, frac))
-        self.cmd("L RFPOWER %.4f" % frac)
+        if self._ftx1():
+            head = self._ftx1_power()[0]
+            if head == "2":     # SPA-1: whole watts, 5 W at least
+                self.raw("PC2%03d;" % max(5, int(math.floor(w))))
+            else:               # Field Head: 0.5 W at least, tenths below 10 W
+                v = max(0.5, math.floor(w * 10) / 10.0)
+                self.raw("PC1%03d;" % v if v == int(v) else "PC1%.1f;" % v)
+        else:
+            frac = math.floor(w / self._watts_per_level() * 10000) / 10000.0
+            frac = max(0.0, min(1.0, frac))
+            self.cmd("L RFPOWER %.4f" % frac)
         for i in range(3):
             time.sleep(0.1)
             got = self.power()
@@ -704,10 +783,18 @@ class Rigctld:
 
 
 def filter_widths(top=4000):
-    """Filter widths offered: 10-100 Hz in 10s, 150-900 in 50s, then 100s."""
-    w = list(range(10, 101, 10)) + list(range(150, 901, 50))
-    w += list(range(1000, int(top) + 1, 100))
+    """The KX2's and KX3's filter widths: 50-950 Hz in 50s, then 1000 Hz up
+    in 100s, to `top` (the radios go to 4000)."""
+    w = list(range(50, 951, 50)) + list(range(1000, int(top) + 1, 100))
     return [x for x in w if x <= top]
+
+
+def parse_width(text):
+    """'2.7000 kHz' -> 2700, '50.0 Hz' -> 50; None for 'ANY' and the like."""
+    m = re.match(r"\s*([\d.]+)\s*(k?)hz", text.strip().lower())
+    if not m:
+        return None
+    return int(round(float(m.group(1)) * (1000 if m.group(2) else 1)))
 
 
 def _radio_replies(body, sent):
@@ -1283,6 +1370,8 @@ def build_parser():
                     help="also tune at startup")
     ap.add_argument("-v", "--verbose", action="store_true",
                     help="show every command sent and reply received")
+    if ADDON and hasattr(ADDON, "add_arguments"):
+        ADDON.add_arguments(ap)
     return ap
 
 
@@ -1375,6 +1464,9 @@ class Follower:
         self.last_mode_read = 0.0
         self.last_reports_off = 0.0
         self.last_controls_read = 0.0
+        self._ptt_shown_at = 0.0   # time of the PTT reading the window shows
+        self.amp_waiting = False   # the amp didn't answer at Start: keep asking
+        self.last_amp_probe = 0.0
         self.dead_controls = set()      # control reads that failed: not polled
         self.last_bypass_check = 0.0
         self.rtx = None                 # the radio's transmission being watched
@@ -1444,9 +1536,11 @@ class Follower:
         self.cur_band = self.hr.get_band()
         if self.cur_band is None:
             self._set(amp_ok=False)
-            log.warning("The HR-50 didn't answer 'HRBN;'. Check the port and baud "
-                        "rate. (Band switching may still work; replies are only "
-                        "needed for tuning.)")
+            self.amp_waiting = True
+            log.warning("*** The HR-50 doesn't answer: is it switched on? The %s "
+                        "stays at or below the %g W limit, and Stentor sets the amp "
+                        "up as soon as it answers. (Or check its port and baud "
+                        "rate.) ***", a.rig_name, a.max_power)
         else:
             self._set(amp_ok=True)
             log.info("HR-50 is on band number %d", self.cur_band)
@@ -1456,11 +1550,12 @@ class Follower:
         self.send_radio_cmd(a.radio_start_cmd, "start")
         p = enforce_max_power(self.rig, a)
         self._set(rig_power=p)
-        self._amp_at_start(p)  # after the radio is at its low power
         self.last_power_check = self.last_status_read = time.time()
-        self._reports_off()
         self.started = True
-        self.read_amp_status()  # once at start; again after tunes and changes
+        if not self.amp_waiting:
+            self._amp_at_start(p)  # after the radio is at its low power
+            self._reports_off()
+            self.read_amp_status()  # once at start; again after tunes and changes
         try:
             self._set(rig_modes=self.rig.modes())
         except RIG_ERRORS as e:
@@ -1490,6 +1585,32 @@ class Follower:
         if p is not None:
             self._set(rig_power=p)
         return p
+
+    def _look_for_amp(self, now):
+        """The HR-50 didn't answer at Start (switched off?): ask it every few
+        seconds, never while the radio is keyed, and set it up once it answers.
+        Until then the radio stays at the limit: an HR-50 switched on comes
+        up in the mode it had, which can be COR."""
+        if now - self.last_amp_probe < AMP_PROBE_EVERY or self.status.get("tuning"):
+            return
+        self.last_amp_probe = now
+        if self.rig.ptt(max_age=1.0):
+            return
+        band = self.hr.get_band(tries=1)
+        if band is None:
+            return
+        a = self.args
+        self.amp_waiting = False
+        self._set(amp_ok=True)
+        log.info("The HR-50 answers now (band number %d); setting it up.", band)
+        p = enforce_max_power(self.rig, a)
+        self._set(rig_power=p)
+        self.cur_band = band
+        self.sent_freq = None   # send it the frequency and band again
+        self.first = True       # as at Start: no automatic tune for this one
+        self._amp_at_start(p)
+        self._reports_off()
+        self.read_amp_status()
 
     def _amp_at_start(self, p):
         """--amp-mode / --atu at Start; p is the radio's power after the start
@@ -1603,7 +1724,7 @@ class Follower:
         """Tune now at the current frequency (a deliberate request, so it also
         works on --no-tune bands; the 60m segment rule still applies)."""
         f = self.sent_freq or self.pending
-        if not f or band_for(f)[0] is None:
+        if not f or self._amp_band(f)[0] is None:
             log.warning("No HR-50 band frequency yet; can't tune.")
             return
         self._set(tuning=True)
@@ -1798,7 +1919,8 @@ class Follower:
         radio to the power limit afterwards (unless the amp is bypassed);
         "off" bypasses the amp and its ATU first, then lifts the limit;
         "on" brings the radio to the limit first, then sets the amp to its
-        --amp-mode (COR unless that is PTT) and the ATU active."""
+        --amp-mode (COR unless that is PTT) and its ATU to --atu (Bypass or
+        Active; left alone if --atu isn't set)."""
         a = self.args
         if self.status.get("tuning"):
             log.warning("Not sending %r while tuning.", label)
@@ -1831,7 +1953,8 @@ class Follower:
                      "unknown power" if p is None else "%g W" % p)
         elif amp == "on":
             if self._amp_to(a.amp_mode if a.amp_mode in ("ptt", "cor") else "cor", p):
-                self.hr.set_atu("active")
+                if a.atu:
+                    self.hr.set_atu(a.atu)
             self.read_amp_status()
         self.read_rig_mode()
         self.read_controls()
@@ -1855,10 +1978,20 @@ class Follower:
     def read_rig_mode(self):
         try:
             mode, bw = self.rig.mode_bw()
-            self._set(rig_mode=mode, rig_bw=bw)
+            self._set(rig_mode=mode, rig_bw=bw, rig_filters=self.filter_choices(mode))
         except RIG_ERRORS:
             pass
         self.last_mode_read = time.time()
+
+    def filter_choices(self, mode):
+        """Filter widths to offer for a mode (Hz): the KX2's and KX3's own
+        steps (any width in them; Hamlib lists only a few); for other radios
+        Hamlib's list for the mode, or the Elecraft steps if it has none."""
+        top = getattr(self.args, "filter_top", 4000) or 4000
+        mfg, model = self.rig.radio_name()
+        if mfg.lower().startswith("elecraft") and model in ("KX2", "KX3"):
+            return filter_widths(top)
+        return self.rig.filters(mode) or filter_widths(top)
 
     def set_rig_mode(self, mode):
         """Your choice of mode (from the radio's own list); the radio keeps its
@@ -1873,6 +2006,49 @@ class Follower:
         log.info("%s mode set to %s.", self.args.rig_name, mode)
         time.sleep(0.2)
         self.read_rig_mode()
+
+    ELECRAFT_BANDS = 11  # BN 00-10: 160m to 6m (16 and up are transverters)
+
+    def band_step(self, direction):
+        """Band up (+1) or down (-1), as the radio's own band keys do: the
+        radio goes back to where it was on that band. Elecraft: its BN command,
+        skipping bands the radio doesn't have (it keeps the band it's on).
+        Others: Hamlib's BAND_UP/BAND_DOWN, where rigctld offers them."""
+        name = self.args.rig_name
+        if self.status.get("tuning"):
+            log.warning("Not changing bands while tuning.")
+            return
+        if self.rig.ptt():
+            log.warning("Not changing bands while transmitting.")
+            return
+        word = "up" if direction > 0 else "down"
+        if self.rig._elecraft():
+            cur = self.rig.band_number()
+            if cur >= self.ELECRAFT_BANDS:
+                log.warning("The %s is on a transverter band; use its own band "
+                            "keys.", name)
+                return
+            for k in range(1, self.ELECRAFT_BANDS):
+                n = (cur + direction * k) % self.ELECRAFT_BANDS
+                self.rig.set_band_number(n)
+                time.sleep(0.2)
+                if self.rig.band_number() == n:
+                    break
+            else:
+                log.warning("The %s didn't change bands.", name)
+                return
+        else:
+            op = "BAND_UP" if direction > 0 else "BAND_DOWN"
+            if op not in self.rig.vfo_ops():
+                log.warning("Band %s isn't available: rigctld offers no %s for "
+                            "the %s.", word, op, name)
+                return
+            self.rig.vfo_op(op)
+            time.sleep(0.2)
+        f = self.rig.freq()
+        self._set(freq=f)
+        log.info("%s band %s: %s (%.6f MHz).", name, word,
+                 band_for(f)[1] or "not an amp band", f / 1e6)
 
     def set_rig_bw(self, hz):
         if self.status.get("tuning"):
@@ -1911,6 +2087,24 @@ class Follower:
     def step(self):
         """Do one pass. Returns seconds to wait before the next pass (shorter
         just after Tune <radio>, to catch its tune)."""
+        try:
+            return self._step()
+        finally:
+            self._show_ptt()
+
+    def _show_ptt(self):
+        """Show the newest PTT reading from any check (Last TX's once a second,
+        a band switch, a tune...), not just the 5 s button read. No extra
+        questions to the radio."""
+        p, when = self.rig._ptt_seen
+        if p is None or when <= self._ptt_shown_at:
+            return
+        self._ptt_shown_at = when
+        c = self.status.get("controls") or {}
+        if c.get("ptt") != bool(p):
+            self._set(controls=dict(c, ptt=bool(p)))
+
+    def _step(self):
         a = self.args
         try:
             f = self.rig.freq()
@@ -1974,6 +2168,11 @@ class Follower:
             pass  # handled on the next pass
 
         now = time.time()
+        if self.amp_waiting:
+            try:
+                self._look_for_amp(now)
+            except (RIG_ERRORS + (serial.SerialException,)):
+                pass  # handled on the next pass
         if not self.status.get("tuning") and now - self.last_mode_read >= a.mode_poll:
             self.read_rig_mode()  # follows mode/filter changes made on the radio
         # Right after Tune <radio>, look 4 times a second: a quick ATU tune
@@ -2019,9 +2218,19 @@ class Follower:
             return min(a.poll, 0.25)
         return a.poll
 
+    def _amp_band(self, f):
+        """(HRBN number, name, in an amateur band?) for the amp. Off the
+        amateur bands, (None, None, True) unless a local add-on gives one."""
+        if ADDON and hasattr(ADDON, "amp_band"):
+            r = ADDON.amp_band(self.args, f, BANDS)
+            if r:
+                return r
+        num, name = band_for(f)
+        return num, name, True
+
     def _act_on(self, f):
         a, hr = self.args, self.hr
-        band, name = band_for(f)
+        band, name, ham = self._amp_band(f)
         # Mark this frequency as handled *before* doing anything that can fail.
         # Otherwise a rigctld timeout in the middle (e.g. during a tune)
         # makes the next pass handle the same frequency again - and tune again.
@@ -2031,15 +2240,19 @@ class Follower:
         if band is None:
             log.info("%.6f MHz is outside the HR-50's bands; ignoring.", f / 1e6)
         else:
-            hr.set_freq(f)
+            if ham:
+                hr.set_freq(f)
+            # Off the amateur bands the amp gets only the band number, so its
+            # own frequency handling can't pick a different band.
             band_changed = band != self.cur_band
+            where = name if ham else "outside the ham bands; amp on %s, the next band up" % name
             if band_changed:
                 hr.set_band(band)
-                log.info("%.6f MHz -> %s (HRBN%d)", f / 1e6, name, band)
+                log.info("%.6f MHz -> %s (HRBN%d)", f / 1e6, where, band)
                 self.cur_band = band
                 time.sleep(0.5)  # let the relays settle
             else:
-                log.info("%.6f MHz (%s)", f / 1e6, name)
+                log.info("%.6f MHz (%s)", f / 1e6, where)
             self._set(band=name)
 
             seg = low_power_segment(f)
@@ -2053,9 +2266,20 @@ class Follower:
                 do_tune = a.tune_now
             else:
                 do_tune = band_changed and a.tune != "never"
+            if do_tune and not ham:
+                log.info("Not tuning automatically outside the ham bands. Press "
+                         "Tune now if you need to.")
+                do_tune = False
             if do_tune and name in a.no_tune:
                 log.info("Not tuning on %s (--no-tune).", name)
                 do_tune = False
+            if do_tune:
+                # Nothing for the HR-50 to tune: say so quietly, once per band.
+                why = ("the amp is OFF" if hr.amp_mode() == "OFF" else
+                       "the amp's ATU is bypassed" if hr.atu() == "BYPASS" else None)
+                if why:
+                    log.info("Not tuning automatically: %s.", why)
+                    do_tune = False
             if do_tune and not first and self._in_data_mode():
                 log.info("The %s is in a data mode, so not tuning "
                          "automatically. Press Tune now if you need to.", a.rig_name)
