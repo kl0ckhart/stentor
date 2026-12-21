@@ -1,4 +1,4 @@
-# Stentor (version 0.9.3, beta)
+# Stentor (version 0.9.6, beta)
 
 *Named for Stentor, the herald in Homer's Iliad whose voice was as loud as fifty
 men: the radio's voice, made louder by the Hardrock-50.*
@@ -47,25 +47,40 @@ in each version is in `CHANGELOG.md`.
 ## Tested with
 
 An Elecraft KX2 and a HobbyPCB Hardrock-50, through Hamlib 4.7.2 on macOS
-(Homebrew), 80m to 10m. Tested on the radio: Start and Stop, band following,
-HR-50 tunes, the power limit on each band, mode and filter, the radio buttons
-(VFO A/B, A/B, Split, ATT, PRE, NB, PTT, and the faster PTT display), band ▼/▲
-and the mode buttons, your own buttons including HR50 On and HR50 Off, Tune KX2,
-the amp's Last Tune and Last TX, rigctld logging, the firmware line (matches
-the KX2's own FW REVS), and the double-click app on macOS. There is also an
-automated test suite (see Tests) built from that radio's and amp's replies.
+(Homebrew), 80m to 10m. Tested on the radio:
+
+- Start and Stop, band following, HR-50 tunes, and the power limit on each band.
+- Mode and filter, including the KX2 filter widths (50–950 Hz in 50s, then
+  100s to 4000).
+- The radio buttons (VFO A/B, A/B, Split, ATT, PRE, NB, PTT, and the faster
+  PTT display), band ▼/▲ and the mode buttons.
+- Your own buttons, including HR50 On and HR50 Off, and Tune KX2.
+- The amp's ATU in bypass at Start by default.
+- An HR-50 switched on after Start: found within a few seconds and set up.
+- The HR-50 switch: off and on while running, and remembered across a restart.
+- The radio set to match the amp's Mode buttons (PTT/COR, QRP, OFF) and changes
+  made on the amp's front panel (QRP to COR, COR to OFF).
+- QRP with "Amp ATU in QRP" set to Bypass: the QRP power for each mode, held
+  there when turned up on the radio, following mode changes, and refused with
+  a setting empty; a QRP power above 5 W refused with the QSK board selected.
+- The over-5 W warning for the power limit with the amp.
+- Temp and Volts, the amp's Last Tune and Last TX, including during VARA
+  sessions on 15m and 40m, with only unexpected transmissions logged.
+- rigctld logging, the firmware line (matches the KX2's own FW REVS), and the
+  double-click app on macOS.
+
+There is also an automated test suite (see Tests) built from that radio's and
+amp's replies.
 
 **Not yet tested on the radio:**
 
-- The KX2 filter widths of 0.8.8 (50–950 Hz in 50s, then 100s to 4000).
-- The amp's ATU bypassed by default and HR50 On following that setting (0.8.5).
-- An HR-50 switched on after Start (0.8.7).
-- Temp and Volts from each transmit report (0.8.9).
-- The HR-50 switch (0.9.2), and the radio set to match the amp (0.9.3).
+- HR50 On following the "Amp ATU at Start and HR50 On" setting (0.8.5).
+- QRP with "Amp ATU in QRP" set to Active (the HR-50's ATU in QRP).
+- The 0.9.6 changes: fewer questions to the radio, and no radio commands when
+  an amp mode check gets no answer.
 - The radio's power and transmit readings (Radio section's Last TX) during a
   long carrier: once, a long key-down showed only 1-2 seconds of transmit and
   0 W.
-- Last TX during a VARA or Winlink session.
 - The Linux launcher made by `make_app.sh`.
 - Linux (Ubuntu) in general, and any radio other than the KX2.
 
@@ -156,7 +171,9 @@ reads at or below the limit.
   is there no limit; in QRP the QRP power for the mode is the limit (see
   below). A limit above 5 W needs you to accept a warning (see below).
 - **Follows the amp.** Every 2 seconds, while the radio isn't transmitting,
-  Stentor asks the amp its mode. If it was changed on the amp's front panel,
+  Stentor asks the amp its mode. (To check the radio isn't transmitting, it
+  reuses Last TX's PTT reading from the same moment rather than asking the
+  radio again.) If it was changed on the amp's front panel,
   the radio is set to match, as with the Mode buttons below. If the amp
   doesn't answer, its mode counts as unknown and the limit applies at once,
   but no commands are sent to the radio (it may be transmitting); in QRP, the
