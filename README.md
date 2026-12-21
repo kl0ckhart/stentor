@@ -1,4 +1,4 @@
-# Stentor (version 0.8.9, beta)
+# Stentor (version 0.9.3, beta)
 
 *Named for Stentor, the herald in Homer's Iliad whose voice was as loud as fifty
 men: the radio's voice, made louder by the Hardrock-50.*
@@ -49,17 +49,24 @@ in each version is in `CHANGELOG.md`.
 An Elecraft KX2 and a HobbyPCB Hardrock-50, through Hamlib 4.7.2 on macOS
 (Homebrew), 80m to 10m. Tested on the radio: Start and Stop, band following,
 HR-50 tunes, the power limit on each band, mode and filter, the radio buttons
-(VFO A/B, A/B, Split, ATT, PRE, NB, PTT), your own buttons including HR50 On and
-HR50 Off, Tune KX2, and the amp's Last Tune and Last TX. There is also an
+(VFO A/B, A/B, Split, ATT, PRE, NB, PTT, and the faster PTT display), band ▼/▲
+and the mode buttons, your own buttons including HR50 On and HR50 Off, Tune KX2,
+the amp's Last Tune and Last TX, rigctld logging, the firmware line (matches
+the KX2's own FW REVS), and the double-click app on macOS. There is also an
 automated test suite (see Tests) built from that radio's and amp's replies.
 
 **Not yet tested on the radio:**
 
+- The KX2 filter widths of 0.8.8 (50–950 Hz in 50s, then 100s to 4000).
+- The amp's ATU bypassed by default and HR50 On following that setting (0.8.5).
+- An HR-50 switched on after Start (0.8.7).
+- Temp and Volts from each transmit report (0.8.9).
+- The HR-50 switch (0.9.2), and the radio set to match the amp (0.9.3).
 - The radio's power and transmit readings (Radio section's Last TX) during a
   long carrier: once, a long key-down showed only 1-2 seconds of transmit and
   0 W.
 - Last TX during a VARA or Winlink session.
-- The double-click app made by `make_app.sh`, on macOS and on Linux.
+- The Linux launcher made by `make_app.sh`.
 - Linux (Ubuntu) in general, and any radio other than the KX2.
 
 **Simulated, not on real radios:** the KX3, IC-705 and FTX-1 (Field Head),
@@ -110,9 +117,12 @@ reads at or below the limit.
   one per mode; if the radio can't do a width, it picks the nearest one it can
   and the window shows that. Changes made on the radio itself show up within a
   second. A tune puts back the mode and filter it found.
-- **Transmissions Stentor didn't key:** with Last TX on, a transmit report the
-  amp sends when Stentor hasn't keyed the radio is logged as "Amp reported a
-  transmission Stentor didn't key", with how long ago Stentor last unkeyed it.
+- **Transmissions Stentor didn't key or see:** with Last TX on, a transmit
+  report the amp sends when Stentor hasn't keyed the radio, and hasn't seen it
+  transmitting in the last 10 seconds, is logged as "Amp reported a
+  transmission Stentor didn't key and didn't see the KX2 make", with how long
+  ago Stentor last unkeyed it. Transmissions keyed by VARA, fldigi and the like
+  are seen on the radio, so they aren't logged each time.
 - **Last TX (optional, off by default):** power and SWR after every
   transmission, from the amp's automatic transmit reports (Settings → Amplifier
   → "Amp transmit reports", or `--tx-reports`). In earlier testing the HR-50
@@ -123,7 +133,9 @@ reads at or below the limit.
   tunes, as before.
 - **Radio buttons:** VFO A, VFO B, A/B (swap), Split, ATT, PRE, NB and PTT,
   green when on (PTT red while keyed), read back from the radio every 5 seconds
-  so changes made on the radio show too. PTT keys the radio only at or below the
+  so changes made on the radio show too. PTT shows within about a second of
+  the radio keying or unkeying, from the transmit check Stentor already makes
+  once a second (no extra questions to the radio). PTT keys the radio only at or below the
   power limit; while it's keyed, everything else is grayed out. A/B uses the
   radio's own FA/FB commands (Elecraft and Kenwood), since Hamlib has no A/B swap
   for the KX2.
@@ -141,11 +153,59 @@ reads at or below the limit.
     radio is then left at that power.
 - **Keeps the radio at or below 1 W** (`--max-power`), checking every 2 seconds,
   whenever the amp may amplify. Only while the amp is known to be OFF (bypassed)
-  is there no limit; then Stentor asks the amp its mode every 5 seconds, and if
-  it isn't OFF any more (or doesn't answer), the limit is back at once. The amp's
-  PTT and COR buttons turn the radio down to the limit before switching.
+  is there no limit; in QRP the QRP power for the mode is the limit (see
+  below). A limit above 5 W needs you to accept a warning (see below).
+- **Follows the amp.** Every 2 seconds, while the radio isn't transmitting,
+  Stentor asks the amp its mode. If it was changed on the amp's front panel,
+  the radio is set to match, as with the Mode buttons below. If the amp
+  doesn't answer, its mode counts as unknown and the limit applies at once,
+  but no commands are sent to the radio (it may be transmitting); in QRP, the
+  QRP power is put back once the amp answers in QRP again.
+- **The amp's Mode buttons set the radio to match,** using your radio Start
+  and Stop commands (on the KX2: its ATU off and 1 W, or its ATU on and 5 W):
+
+  | Mode button | Radio |
+  |---|---|
+  | PTT or COR | Start commands and the power limit first, then the amp |
+  | QRP (no amplifier) | The amp first (it must confirm QRP), then the radio set up for QRP (see QRP below) |
+  | OFF | The amp first; once it confirms OFF, the Stop commands |
+
+- **QRP.** In QRP mode the HR-50's power amplifier is bypassed and the radio's
+  output goes straight to the HR-50's ATU. Its manual gives the most it can
+  take in QRP: **20 W with the T/R relay, 5 W with the QSK board.** Settings
+  (Amplifier section):
+
+  | Setting | What it does |
+  |---|---|
+  | Amp ATU in QRP | **Bypass:** your Stop commands (KX2: its own ATU on), the HR-50's ATU bypassed. **Active:** your Start commands (KX2: its ATU off), the HR-50's ATU active. Empty until you choose. |
+  | QSK board installed | **yes** if your HR-50 has the QSK board (QRP maximum 5 W); **no** means the T/R relay (20 W). |
+  | QRP power, CW / Data / SSB/AM/FM | The radio's power in QRP for each kind of mode. Empty until you fill them in. Data is DATA, PKT, DIG and RTTY modes; SSB/AM/FM is everything that isn't CW or Data. A number above the QRP maximum isn't accepted, and ticking QSK isn't accepted while one is above 5 W. |
+
+  Going into QRP (the Mode button, or the amp's front panel): the amp first,
+  then the radio commands and the amp's ATU as chosen, then the QRP power for
+  the radio's mode. While in QRP:
+  - **A mode change on the radio** to another kind (say CW to SSB) sets that
+    kind's QRP power, higher or lower.
+  - **Turned higher on the radio**, the power is pulled back to the setting
+    within about 2 seconds. Turned lower, it's left alone.
+  - **An empty setting is refused.** The QRP button does nothing, and the log
+    says which setting to fill in. If the amp is put in QRP on its front panel
+    (or found in QRP) with a setting empty, or the radio changes to a mode whose
+    QRP power is empty, Stentor sets the amp **OFF** and sends your Stop commands.
+  - A tune puts the radio back to its QRP power afterwards, not to the 1 W
+    limit.
+  - Leaving QRP works like the other Mode buttons: PTT or COR gets the Start
+    commands and the limit before the amp amplifies.
+- **A power limit above 5 W** (Radio power limit with amp): saving it brings up
+  a warning that more than 5 W into the HR-50 while it amplifies is your
+  responsibility. Cancel is the default; to go ahead you press **Use … anyway**.
+  The accepted value is remembered; a higher one asks again. The log shows
+  when the warning appears and whether it was accepted or cancelled, and each
+  Settings save logs the power limit. On the command
+  line the same needs `--accept-over-5w`, or Stentor won't start.
 - **Tune now (HR-50)** is grayed out, and auto-tune skipped, while the amp is
-  OFF or its ATU is in bypass: the HR-50 only tunes when it goes into transmit,
+  OFF or its ATU is in bypass (a band change then logs one line, "Not tuning
+  automatically: ...", not a warning): the HR-50 only tunes when it goes into transmit,
   which it doesn't in OFF (seen on the radio: the tune failed and left the amp
   armed for the next transmission).
 - **A tune where no power reached the amp** (its report says 0 W, e.g. on a
@@ -230,20 +290,34 @@ The amp is the one you already use (e.g. `/dev/cu.usbserial-DO019R5Y`); the KX2
 is the other (e.g. `/dev/cu.usbserial-833110`). Not sure? Unplug one USB cable,
 press Refresh in Settings, and see which port disappears.
 
-## rigctld on its own
+## The HR-50 switch
 
-The **Start rigctld** button in the window's top row starts `rigctld` without the
-amp following, e.g. for Winlink with the amp out of line. It turns green, and
-reads **Stop rigctld**, while it runs.
+**HR-50 on / HR-50 off** in the top row says whether Stentor controls the amp.
+It's remembered between sessions, and can be switched before Start or while
+running.
 
-- **Start** (the main button) uses that `rigctld` if it's running, and leaves it
-  running at Stop. If none is running, Start starts its own and stops it again
-  at Stop.
-- The rigctld button is grayed out while the program is running (use Stop
-  first), and shows **rigctld (other)** if a `rigctld` that the window didn't
-  start is answering, e.g. one you started in Terminal.
-- Closing the window stops the `rigctld` it started, unless "Leave rigctld
-  running at Stop" is **yes**.
+- **HR-50 off at Start:** the amp is set to OFF with its ATU bypassed, and only
+  once it confirms OFF does Stentor let go of its port. It's never set to COR.
+  The radio then gets your **Stop** commands (KX2: its ATU on, 5 W), not the
+  Start ones. If the amp doesn't answer (switched off), it can't be confirmed
+  OFF, so the radio gets the Start commands and is held at the power limit
+  until the amp answers and is set OFF; then the Stop commands.
+- **While it's off:** nothing is sent to the amp (no band following, no tunes;
+  its buttons, Tune now, and any button of yours set to Amp On are grayed
+  out). The radio has no power limit, and everything on the radio side works,
+  including Tune KX2. The HR-50 dot is **amber**.
+- **Switched off while running:** the same, from that moment (not while
+  transmitting or tuning), then the radio Stop commands. If the amp doesn't
+  confirm OFF, its control stays on and the radio isn't changed.
+- **Switched on while running:** Stentor opens the amp's port again and takes
+  it **as it is**: its mode and ATU aren't changed. Band following and its
+  status resume. The radio is set to match the amp as found: in PTT or COR,
+  the power limit at once and then your Start commands; in QRP, the QRP
+  setup (or, with a QRP setting empty, the amp OFF); in OFF, nothing changes.
+- **HR-50 on at Start:** Start works as always (radio to the limit, then the
+  amp's mode and ATU from Settings).
+- **Stop** with it off sends your radio Stop commands and nothing to the amp,
+  which is already OFF.
 
 ## Winlink, VARA and other programs
 
@@ -252,17 +326,27 @@ other programs to Hamlib's **NET rigctl** (model 2) at `127.0.0.1:4532`.
 
 - **Start this program first**, so `rigctld` is running when they connect.
 - **At Stop the program stops the `rigctld` it started,** and the other programs
-  lose the radio. To keep it running, either start it with the rigctld button
-  first, or set Settings → rigctld → "Leave rigctld running at Stop" to **yes**
-  (`--leave-rigctld`). Then the window starts `rigctld` as its own, and the
-  rigctld button can stop it later.
+  lose the radio. To keep it running, set Settings → rigctld → "Leave rigctld
+  running at Stop" to **yes** (`--leave-rigctld`): Stop then leaves it running,
+  the next Start uses it, and it keeps running after the window closes. To
+  stop it, set that back to **no** and close the window. A `rigctld` started
+  some other way (e.g. in Terminal) is used as it is and never stopped.
 - `rigctld` is started with `-T 127.0.0.1`, so both `127.0.0.1` and `localhost`
   work.
 
+**fldigi:** Configure → Rig Control → Hamlib: tick **Use Hamlib**, Rig
+**Hamlib NET rigctl**, Device `127.0.0.1:4532`; for fldigi to key the radio,
+tick **PTT via Hamlib command**; then **Initialize** and **Save**. Don't let
+fldigi open the radio's serial port itself (only `rigctld` can have it), and
+leave its power control alone: while the amp is amplifying, Stentor turns the
+radio back down to the limit within a few seconds. Audio still goes through
+your sound card interface.
+
 ## The window
 
-- **Top row:** Start/Stop, ⚙ Settings, the Log checkbox, Start/Stop rigctld, and
-  green dots when `rigctld` and the HR-50 are connected.
+- **Top row:** Start/Stop, ⚙ Settings, the Log checkbox, the HR-50 switch
+  (green when on), and dots for `rigctld` and the HR-50: green when connected,
+  red when not answering, amber while the HR-50 switch is off.
 - **Frequency**, in Arial 24 bold.
 - **Radio** on the left and **Amplifier** with **Amp tuning** under it on the right,
   the same width.
@@ -270,13 +354,14 @@ other programs to Hamlib's **NET rigctl** (model 2) at `127.0.0.1:4532`.
     the mode buttons (the radio's mode green; all grayed out while stopped,
     tuning or transmitting), the radio's power and limit, **Tune KX2**, the radio's **Last Tune**
     and **Last TX** (its own power and SWR meters, read once a second while it
-    transmits; orange above 2:1, red above 3:1), the radio buttons, your own
+    transmits; orange above 2:1, red above 3:1), the radio's firmware (read
+    at Start; KX2 and KX3 only), the radio buttons, your own
     buttons and **Edit buttons…**. A short transmission (under a second) can be
     missed.
   - **Amplifier:** Mode (OFF, PTT, COR, QRP) and ATU (Bypass, Active) buttons,
-    with the amp's temperature and supply voltage under them (read at Start,
-    after tunes and changes, and from each transmit report when "Amp transmit
-    reports" is on). The active setting is green.
+    with the amp's temperature and supply voltage under them (read with the
+    amp's mode every 2 seconds while not transmitting, and from each transmit
+    report when "Amp transmit reports" is on). The active setting is green.
   - **Tuning:** Tune now, the Auto-tune checkbox, the last tune's result, SWR,
     power, band and time ("– (amp ATU bypassed)" while the amp's ATU is
     bypassed), and Last TX (SWR, power, band and time of the last
@@ -296,8 +381,9 @@ The window is 730 pixels wide by default; Settings → Window takes 640–730.
 **Settings** are in two columns: Radio (name, port, baud rate,
 Hamlib model, commands at Start and Stop, widest filter offered, poll and settle
 times) and rigctld (port, leave running at Stop, log detail, path) on the left; Amplifier (port,
-baud rate, power limit, mode and ATU at Start and Stop, transmit reports, status
-reads), Tuning (auto-tune, data modes, bands never auto-tuned, tune mode, power
+baud rate, power limit, mode and ATU at Start and Stop ("Amp ATU at Start and
+HR50 On"; Bypass by default), transmit reports, "Read status every" for the
+amp's status), Tuning (auto-tune, data modes, bands never auto-tuned, tune mode, power
 and time) and Window (width) on the right.
 
 ## The command line
@@ -326,6 +412,15 @@ Found while testing, and handled by Stentor. They may help anyone else using
 these together.
 
 **The KX2 through Hamlib**
+
+- **Firmware:** `RVM;` and `RVD;` give the MCU and DSP revisions (e.g.
+  `RVM02.88;`); Stentor reads them at Start and shows them under Last TX.
+- **The serial number can't be read over CAT:** the KX2 answers `?;` when its
+  SER NUM menu (026) is read (`MN026;MP;`), as Elecraft's programmer's
+  reference says.
+- **Voltage, PA temperature and amp-hours** have no command of their own: the
+  only way is to switch VFO B's display to them (`DB02`, `DB05`, `DB09`) and
+  read its text, which changes what VFO B shows. Stentor doesn't read them.
 
 - **Power has two scales, and one of them changes with the band.** Hamlib's
   `l`/`L RFPOWER` and `\power2mW` agree: 15 W full scale on 80m, 40m and 20m,
@@ -407,6 +502,11 @@ these together.
 
 ## Options
 
+A local add-on file, `stentor_local.py` next to `stentor.py`, can add options
+and change how frequencies outside the ham bands are handled. It isn't part of
+Stentor; without it, nothing changes (see the comment near the top of
+`stentor.py`).
+
 | Option | What it does |
 |---|---|
 | `--port` | HR-50 serial port (required) |
@@ -440,8 +540,13 @@ these together.
 | `--tune-seconds` | Time to stay keyed while tuning (default 3) |
 | `--no-tune` | Bands never auto-tuned (default 30m; `none` for every band) |
 | `--tx-reports` | Keep the amp's transmit reports on, for Last TX (off by default) |
+| `--hr50-off` | HR-50 control off: at Start the amp is set OFF with its ATU bypassed (it must confirm), then left alone; no power limit (the window's HR-50 switch) |
 | `--tune-in-data` | Allow automatic tunes in data modes |
-| `--max-power` | Highest radio power with the amp (default 1 W) |
+| `--max-power` | Highest radio power with the amp (default 1 W); above 5 W needs `--accept-over-5w` |
+| `--accept-over-5w` | Accept a `--max-power` above 5 W (at your own risk) |
+| `--qrp-atu` | In QRP: `bypass` (Stop commands, radio's own ATU; HR-50 ATU bypassed) or `active` (Start commands; HR-50 ATU active). No default: QRP is refused until set |
+| `--qsk` | The HR-50 has the QSK board (QRP maximum 5 W; without it 20 W) |
+| `--qrp-power-cw`, `--qrp-power-data`, `--qrp-power-ssb` | Radio power in QRP for CW, data modes, and everything else. No default: QRP is refused in that mode until set |
 | `--power-check` | Seconds between power checks (default 2) |
 | `--radio-tx-poll` | Seconds between PTT reads for the Radio section's Last TX and Last Tune (default 1; 0 = off) |
 | `--controls-poll` | Seconds between reads of VFO, split, ATT, PRE, NB and PTT (default 5) |
