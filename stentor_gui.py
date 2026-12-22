@@ -1314,6 +1314,23 @@ def over_5w_warning(parent, watts):
 
 
 class SettingsDialog:
+    def _fit(self, canvas, bar, frm, btns):
+        """Size the window to the settings, but no taller than the screen
+        allows: then the settings scroll and the buttons stay in view."""
+        self.win.update_idletasks()
+        w, h = frm.winfo_reqwidth(), frm.winfo_reqheight()
+        room = self.win.winfo_screenheight() - 120 - btns.winfo_reqheight()
+        canvas.configure(scrollregion=(0, 0, w, h), width=w, height=min(h, room))
+        if h > room:
+            bar.pack(side="right", fill="y")
+
+            def wheel(e):
+                step = -1 if (e.num == 4 or e.delta > 0) else 1
+                canvas.yview_scroll(step, "units")
+            for ev in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                self.win.bind(ev, wheel)
+        self.win.geometry("+%d+%d" % (max(0, self.win.winfo_x()), 20))
+
     def __init__(self, app):
         self.app = app
         self.win = tk.Toplevel(app.root)
@@ -1321,8 +1338,18 @@ class SettingsDialog:
         self.win.transient(app.root)
         self.vars = {}
         s = app.settings
-        frm = ttk.Frame(self.win, padding=10)
-        frm.pack(fill="both", expand=True)
+        # The buttons stay at the bottom, always visible; the settings above
+        # them scroll if the screen is too short for them (e.g. an 11" laptop).
+        btns = ttk.Frame(self.win, padding=(10, 6, 10, 10))
+        btns.pack(side="bottom", fill="x")
+        area = ttk.Frame(self.win)
+        area.pack(side="top", fill="both", expand=True)
+        canvas = tk.Canvas(area, highlightthickness=0, borderwidth=0)
+        bar = ttk.Scrollbar(area, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=bar.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        frm = ttk.Frame(canvas, padding=(10, 10, 10, 0))
+        canvas.create_window(0, 0, window=frm, anchor="nw")
         head = tkfont.nametofont("TkDefaultFont").copy()
         head.configure(weight="bold")
         sections = dict(SECTIONS)
@@ -1343,11 +1370,10 @@ class SettingsDialog:
                 "port first: rigctld needs it.")
         ttk.Label(frm, text=note, wraplength=620, foreground="#555"
                   ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(10, 4))
-        btns = ttk.Frame(frm)
-        btns.grid(row=2, column=0, columnspan=2, sticky="e", pady=(6, 0))
-        ttk.Button(btns, text="Defaults", command=self.defaults).pack(side="left", padx=4)
-        ttk.Button(btns, text="Cancel", command=self.win.destroy).pack(side="left", padx=4)
-        ttk.Button(btns, text="Save", command=self.save).pack(side="left", padx=4)
+        ttk.Button(btns, text="Save", command=self.save).pack(side="right", padx=4)
+        ttk.Button(btns, text="Cancel", command=self.win.destroy).pack(side="right", padx=4)
+        ttk.Button(btns, text="Defaults", command=self.defaults).pack(side="right", padx=4)
+        self._fit(canvas, bar, frm, btns)
         self.win.grab_set()
 
     def _field(self, parent, r, s, key, label, kind, extra):
