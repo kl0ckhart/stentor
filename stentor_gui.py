@@ -75,6 +75,11 @@ SECTIONS = [
         ("stop_amp_mode", "Amp mode at Stop (before radio cmds)", "choice",
          ["leave alone", "OFF", "PTT", "COR", "QRP"]),
         ("stop_atu", "Amp ATU at Stop", "choice", ["leave alone", "Bypass", "Active"]),
+        ("qrp_atu", "Amp ATU in QRP (must be chosen)", "choice", ["", "Bypass", "Active"]),
+        ("qsk", "QSK board installed (QRP max 5 W)", "choice", ["no", "yes"]),
+        ("qrp_power_cw", "QRP power, CW (W)", "optfloat", None),
+        ("qrp_power_data", "QRP power, Data (W)", "optfloat", None),
+        ("qrp_power_ssb", "QRP power, SSB/AM/FM (W)", "optfloat", None),
         ("tx_reports", "Amp transmit reports (Last TX)", "choice", ["no", "yes"]),
         ("status_every", "Read status every (s, 0 = off)", "float", None),
     ]),
@@ -117,8 +122,10 @@ FIELDS = [f for _, fields in SECTIONS for f in fields]
 
 # Your known-good values; everything else comes from stentor.py's defaults.
 GUI_DEFAULTS = {"baud": 19200, "settle": 0.5, "poll": 0.5, "radio_port": "",
-                "radio_baud": 38400, "leave_rigctld": "no", "filter_top": 4000,
-                "tx_reports": "no",
+                "radio_baud": 38400, "leave_rigctld": "no", "filter_top": 4000, "hr50": "on",
+                "tx_reports": "no", "qrp_atu": "", "qsk": "no",
+                # The highest power limit above 5 W accepted at the warning.
+                "accepted_over_5w": 0,
                 # Your own buttons: [label, radio commands]; "" = an empty slot.
                 "buttons": [["HR50 On", "MN023;MP001;MN255;PC010;", "on"],
                             ["HR50 Off", "MN023;MP002;MN255;PC050;", "off"],
@@ -188,6 +195,14 @@ def save_settings(s):
 
 def settings_to_args(s):
     """Build Stentor's options from GUI settings. Returns (args, error)."""
+    s = dict(s, hr50_off="yes" if s.get("hr50") == "off" else "no")
+    accepted = s.pop("accepted_over_5w", 0)
+    try:
+        mp = float(s.get("max_power") or 0)
+        ok = mp <= core.OVER_5W or mp <= float(accepted or 0)
+    except (TypeError, ValueError):
+        ok = False
+    s["accept_over_5w"] = "yes" if ok else "no"
     return core.args_from_settings(s)
 
 
@@ -324,6 +339,11 @@ class Worker(threading.Thread):
                         self.fol.band_step(value)
                     elif name == "cmd_button":
                         self.fol.command_button(*value)
+                    elif name == "amp_control":
+                        if value:
+                            self.fol.start_amp()
+                        else:
+                            self.fol.stop_amp()
                 except Exception as e:
                     core.log.error("%s failed: %s", name, e)
                 wait = self.fol.step()
@@ -408,9 +428,9 @@ class App:
         self.running = False
         self.stopping = False
         self.last_status = {}
-        # rigctld started with the rigctld button (or for "leave running"):
+        # rigctld the window started for "Leave rigctld running at Stop":
         self.rig_proc = None      # core.RigctldProcess owned by the window
-        self.rig_busy = None      # "starting" / "stopping" while that runs
+        self.rig_busy = None      # "starting" while the window starts its rigctld
         self.rig_state = "off"    # "off", "on" (ours), "external" (someone else's)
 
         handler = QueueLogHandler(self.events)
@@ -449,10 +469,11 @@ class App:
         self.showlog_var = tk.BooleanVar(value=bool(self.settings.get("show_log", True)))
         ttk.Checkbutton(top, text="Log", variable=self.showlog_var,
                         command=self.toggle_log).pack(side="left", padx=6)
-        # rigctld on its own (e.g. for Winlink without the amp following).
-        self.rigctld_btn = FlatButton(top, "Start rigctld", self.rigctld_start_stop,
-                                      width=12)
-        self.rigctld_btn.pack(side="left", padx=(10, 0))
+        # The HR-50 control on or off, remembered. Off: Start (or switching it
+        # off while running) puts the amp OFF + ATU bypass and leaves it alone;
+        # on while running takes it back as it is.
+        self.ampctl_btn = FlatButton(top, "HR-50 on", self.amp_on_off, width=10)
+        self.ampctl_btn.pack(side="left", padx=(10, 0))
         # connection indicators, just left of TX/RX
         ttk.Label(top, text="HR-50").pack(side="right", padx=(0, 12))
         self.amp_dot = tk.Label(top, text="●")
@@ -517,6 +538,10 @@ class App:
         ttk.Label(rl, text="Last TX:").grid(row=1, column=0, sticky="nw", padx=6)
         self.rlasttx_lbl = ttk.Label(rl, text="–")
         self.rlasttx_lbl.grid(row=1, column=1, sticky="w")
+        # The radio's firmware, read at Start (only where Stentor can read it).
+        self.rfw_name = ttk.Label(rl, text="Firmware:")
+        self.rfw_lbl = ttk.Label(rl, text="")
+        self.rfw_shown = None
         autowrap(self.rlasttune_lbl)
         autowrap(self.rlasttx_lbl)
 
@@ -637,7 +662,10 @@ class App:
         self.root.title("Stentor %s  –  %s" % (core.__version__, name))
 
     def set_dot(self, w, ok):
-        w.configure(fg={True: "#1a9c1a", False: "#d00000", None: "#999999"}[ok])
+        # green: answering; red: not answering; gray: not running;
+        # amber: HR-50 control switched off (amp OFF + bypassed, no power limit)
+        w.configure(fg={True: "#1a9c1a", False: "#d00000", None: "#999999",
+                        "off": "#e69500"}[ok])
 
     def send(self, name, value=None):
         if self.worker and self.worker.is_alive():
@@ -734,18 +762,33 @@ class App:
                 if key in ("vfoa", "vfob") else bool(c.get(key))
             b.set_selected(run and on)
         for b, (label, text, amp) in zip(self.cmd_btns, self.cmd_buttons()):
-            b.set_enabled(rig_ok and not keyed and bool(label and (text or amp)))
-        b, rs = self.rigctld_btn, self.rig_state
-        if self.rig_busy:
-            b.configure(text="Starting…" if self.rig_busy == "starting" else "Stopping…")
-        else:
-            b.configure(text={"on": "Stop rigctld", "external": "rigctld (other)"}
-                        .get(rs, "Start rigctld"))
-        b.set_selected(rs == "on" and not self.rig_busy)
-        b.set_enabled(not run and not self.stopping and not self.rig_busy
-                      and rs in ("on", "off"))
+            b.set_enabled(rig_ok and not keyed and bool(label and (text or amp))
+                          and not (amp == "on" and st.get("amp_detached")))
+        amp_on = self.hr50_on()
+        self.ampctl_btn.configure(text="HR-50 on" if amp_on else "HR-50 off")
+        self.ampctl_btn.set_selected(amp_on)
+        self.ampctl_btn.set_enabled(not self.stopping and not (run and (busy or keyed_now)))
+        rs = self.rig_state
         if not run:
             self.set_dot(self.rig_dot, True if rs in ("on", "external") else None)
+
+    def hr50_on(self):
+        """The HR-50 control switch: while running, what Stentor is doing;
+        otherwise the saved setting (what the next Start does)."""
+        if self.running and "amp_detached" in self.last_status:
+            return not self.last_status["amp_detached"]
+        return self.settings.get("hr50", "on") != "off"
+
+    def amp_on_off(self):
+        """Switch the HR-50 control: saved for next time; while running, the
+        amp is let go of (OFF + bypass) or taken back as it is."""
+        want_on = not self.hr50_on()
+        if self.running:
+            self.send("amp_control", want_on)  # saved once Stentor has done it
+        else:
+            self.settings["hr50"] = "on" if want_on else "off"
+            save_settings(self.settings)
+        self.update_controls()
 
     def set_running(self, running):
         self.running = running
@@ -844,8 +887,8 @@ class App:
         if self.rig_busy:
             return
         if args.leave_rigctld and self.rig_state == "off":
-            # rigctld is to outlive Stop: start it as the window's own (so the
-            # rigctld button can stop it later), then start following.
+            # rigctld is to outlive Stop: start it as the window's own, then
+            # start following.
             self.rigctld_start(then=lambda: self._start_worker(args))
             return
         self._start_worker(args)
@@ -858,19 +901,11 @@ class App:
         self.worker.start()
         self.set_running(True)
 
-    # ---- rigctld on its own ----------------------------------------------
+    # ---- the window's own rigctld (Leave rigctld running at Stop) ----------
     def rigctld_args(self):
         s = dict(self.settings)
         s["port"] = s.get("port") or "(not needed for rigctld)"
         return settings_to_args(s)
-
-    def rigctld_start_stop(self):
-        if self.running or self.rig_busy:
-            return
-        if self.rig_state == "on":
-            self.rigctld_stop()
-        elif self.rig_state == "off":
-            self.rigctld_start()
 
     def rigctld_start(self, then=None):
         args, err = self.rigctld_args()
@@ -888,18 +923,6 @@ class App:
                 self.events.put(("rigerr", str(e)))
                 return
             self.events.put(("rigstarted", (rp if rp.owned else None, then)))
-        threading.Thread(target=run, daemon=True).start()
-
-    def rigctld_stop(self):
-        rp = self.rig_proc
-        if not rp:
-            return
-        self.rig_busy = "stopping"
-        self.update_controls()
-
-        def run():
-            rp.stop()
-            self.events.put(("rigstopped", None))
         threading.Thread(target=run, daemon=True).start()
 
     def check_rigctld(self):
@@ -1068,11 +1091,6 @@ class App:
                     self.update_controls()
                     if then:
                         then()
-                elif kind == "rigstopped":
-                    self.rig_busy = None
-                    self.rig_proc = None
-                    self.rig_state = "off"
-                    self.update_controls()
                 elif kind == "rigerr":
                     self.rig_busy = None
                     self.log_line(logging.ERROR, "Could not start rigctld: %s" % data)
@@ -1100,6 +1118,22 @@ class App:
             save_settings(self.settings)
         band = core.band_for(st["freq"])[1] if st.get("freq") else None
         self.band_lbl.configure(text=band or "–")
+        if "amp_detached" in st:
+            want = "off" if st["amp_detached"] else "on"
+            if self.settings.get("hr50", "on") != want:
+                self.settings["hr50"] = want
+                save_settings(self.settings)
+        fw = st.get("rig_firmware") or {}
+        if fw != self.rfw_shown:
+            self.rfw_shown = fw
+            if fw:
+                self.rfw_name.configure(text="%s firmware:" % self.settings.get("rig_name", "Radio"))
+                self.rfw_lbl.configure(text=", ".join("%s %s" % kv for kv in fw.items()))
+                self.rfw_name.grid(row=2, column=0, sticky="nw", padx=6)
+                self.rfw_lbl.grid(row=2, column=1, sticky="w")
+            else:
+                self.rfw_name.grid_remove()
+                self.rfw_lbl.grid_remove()
         vals = self.filter_values()
         if list(self.bw_box.cget("values") or ()) != vals:
             self.bw_box.configure(values=vals)
@@ -1108,7 +1142,7 @@ class App:
             self.bw_var.set(str(bw))
         self.last_status = st
         self.set_dot(self.rig_dot, st.get("rig_ok"))
-        self.set_dot(self.amp_dot, st.get("amp_ok"))
+        self.set_dot(self.amp_dot, "off" if st.get("amp_detached") else st.get("amp_ok"))
         self.update_controls()
         if st.get("temp"):
             self.temp_lbl.configure(text="Temp: %s" % st["temp"])
@@ -1118,6 +1152,8 @@ class App:
             self.power_lbl.configure(
                 text="%g W (no limit: amp bypassed)" % st["rig_power"]
                 if st.get("amp_mode") == "OFF" else
+                "%g W (QRP max %g)" % (st["rig_power"], st["qrp_cap"])
+                if st.get("amp_mode") == "QRP" and st.get("qrp_cap") else
                 "%g W (max %g)" % (st["rig_power"], self.settings["max_power"]))
         self.tuning_lbl.configure(text="TUNING…" if st.get("tuning") else "",
                                   fg="#d00000")
@@ -1224,6 +1260,59 @@ class ButtonEditor:
         self.win.destroy()
 
 
+def over_5w_warning(parent, watts):
+    """The warning for a power limit above 5 W with the amp: Cancel is the
+    default; going ahead needs its own button. True if accepted."""
+    win = tk.Toplevel(parent)
+    win.title("Power limit above 5 W")
+    win.transient(parent)
+    win.resizable(False, False)
+    frm = ttk.Frame(win, padding=14)
+    frm.pack(fill="both", expand=True)
+    head = tkfont.nametofont("TkDefaultFont").copy()
+    head.configure(weight="bold")
+    ttk.Label(frm, text="\u26a0  More than 5 W into the HR-50", font=head
+              ).pack(anchor="w")
+    ttk.Label(frm, wraplength=420, justify="left", text=(
+        "You set the radio power limit with the amp to %g W. While the amp "
+        "amplifies (PTT or COR), the radio may then drive the HR-50 with up to "
+        "%g W, more than the 5 W this program is meant to allow.\n\n"
+        "If you go ahead, it is your responsibility. Stentor's author accepts no "
+        "responsibility for anything that happens.\n\n"
+        "To keep the limit as it was, press Cancel." % (watts, watts))
+              ).pack(anchor="w", pady=(8, 12))
+    got = {"ok": False}
+
+    def accept():
+        got["ok"] = True
+        win.destroy()
+
+    btns = ttk.Frame(frm)
+    btns.pack(fill="x")
+    ttk.Button(btns, text="Use %g W anyway" % watts, command=accept
+               ).pack(side="left")
+    cancel = ttk.Button(btns, text="Cancel", command=win.destroy, default="active")
+    cancel.pack(side="right")
+    cancel.focus_set()
+    win.bind("<Return>", lambda e: win.destroy())
+    win.bind("<Escape>", lambda e: win.destroy())
+    core.log.warning("Power limit with amp set to %g W in Settings: showing the "
+                     "over-5 W warning.", watts)
+    win.grab_set()
+    win.lift()
+    parent.wait_window(win)
+    if got["ok"]:
+        core.log.warning("*** Over-5 W warning accepted: power limit with amp %g W, "
+                         "at your own risk. ***", watts)
+    else:
+        core.log.info("Over-5 W warning cancelled: the power limit stays as it was.")
+    try:
+        parent.grab_set()   # back to the Settings window
+    except tk.TclError:
+        pass
+    return got["ok"]
+
+
 class SettingsDialog:
     def __init__(self, app):
         self.app = app
@@ -1265,6 +1354,8 @@ class SettingsDialog:
         ttk.Label(parent, text=label).grid(row=r, column=0, sticky="w", pady=2,
                                            padx=(0, 10))
         val = s.get(key, "")
+        if val is None:
+            val = ""
         if key == "no_tune" and not isinstance(val, str):
             val = ",".join(sorted(val))
         var = tk.StringVar(value=str(val))
@@ -1306,6 +1397,8 @@ class SettingsDialog:
             try:
                 if kind == "float":
                     new[key] = float(raw)
+                elif kind == "optfloat":
+                    new[key] = float(raw) if raw else None
                 elif kind == "int" or key in ("baud", "radio_baud", "rigctld_verbose"):
                     new[key] = int(raw)
                 else:
@@ -1314,12 +1407,22 @@ class SettingsDialog:
                 messagebox.showerror("Settings", "%s: '%s' isn't a number." % (label, raw),
                                      parent=self.win)
                 return
+        accepted = self.app.settings.get("accepted_over_5w") or 0
+        if new["max_power"] > core.OVER_5W and new["max_power"] > accepted:
+            if not over_5w_warning(self.win, new["max_power"]):
+                return
+            accepted = new["max_power"]
+        new["accepted_over_5w"] = accepted
         if new["port"]:
-            args, err = settings_to_args(dict(new))
+            args, err = settings_to_args(dict(self.app.settings, **new))
             if err:
                 messagebox.showerror("Settings", err, parent=self.win)
                 return
+        old_limit = self.app.settings.get("max_power")
         self.app.settings.update(new)
+        core.log.info("Settings saved (power limit with amp: %g W%s).",
+                      new["max_power"], "" if old_limit == new["max_power"]
+                      else ", was %s W" % old_limit)
         self.app.auto_var.set(new["tune"] != "never")
         self.app.update_title()
         self.app.rtune_btn.configure(text="Tune %s" % self.app.rig_short())
