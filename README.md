@@ -1,4 +1,4 @@
-# Stentor (version 0.9.6, beta)
+# Stentor (version 0.9.7, beta)
 
 *Named for Stentor, the herald in Homer's Iliad whose voice was as loud as fifty
 men: the radio's voice, made louder by the Hardrock-50.*
@@ -316,23 +316,33 @@ running.
 - **HR-50 off at Start:** the amp is set to OFF with its ATU bypassed, and only
   once it confirms OFF does Stentor let go of its port. It's never set to COR.
   The radio then gets your **Stop** commands (KX2: its ATU on, 5 W), not the
-  Start ones. If the amp doesn't answer (switched off), it can't be confirmed
-  OFF, so the radio gets the Start commands and is held at the power limit
-  until the amp answers and is set OFF; then the Stop commands.
+  Start ones. If the amp doesn't answer (powered off), the radio runs without
+  it all the same: the Stop commands and no power limit, and your HR50 Off
+  button works. Stentor keeps looking for the amp; if it's switched on, it's
+  set OFF with its ATU bypassed within a few seconds. (In those seconds an
+  amp that powers up in COR or PTT could see the radio's power, 5 W with your
+  Stop commands, within what the HR-50 takes: 6 W continuous.)
 - **While it's off:** nothing is sent to the amp (no band following, no tunes;
   its buttons, Tune now, and any button of yours set to Amp On are grayed
   out). The radio has no power limit, and everything on the radio side works,
   including Tune KX2. The HR-50 dot is **amber**.
 - **Switched off while running:** the same, from that moment (not while
   transmitting or tuning), then the radio Stop commands. If the amp doesn't
-  confirm OFF, its control stays on and the radio isn't changed.
+  answer at all (powered off), as at Start: the Stop commands, no limit, and
+  it's set OFF when it answers. If it answers but doesn't confirm OFF, its
+  control stays on and the radio isn't changed.
 - **Switched on while running:** Stentor opens the amp's port again and takes
   it **as it is**: its mode and ATU aren't changed. Band following and its
   status resume. The radio is set to match the amp as found: in PTT or COR,
   the power limit at once and then your Start commands; in QRP, the QRP
   setup (or, with a QRP setting empty, the amp OFF); in OFF, nothing changes.
+  If the amp still doesn't answer, the power limit and your Start commands at
+  once, and it's set up as soon as it answers.
 - **HR-50 on at Start:** Start works as always (radio to the limit, then the
-  amp's mode and ATU from Settings).
+  amp's mode and ATU from Settings). If the amp doesn't answer, the radio
+  stays at the limit until it does: with the switch on, a silent amp may be a
+  loose cable or the wrong port, not a powered-off amp. To use the radio
+  without the amp, switch it off first.
 - **Stop** with it off sends your radio Stop commands and nothing to the amp,
   which is already OFF.
 

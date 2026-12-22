@@ -51,7 +51,7 @@ Safety notes
   * Every rigctld call has a timeout, and unkeying is retried.
 """
 
-__version__ = "0.8.9"
+__version__ = "0.9.7"
 
 import argparse
 import atexit
@@ -99,6 +99,33 @@ BANDS = [
 # won't tune here unless the amp is bypassed (OFF) or in QRP mode.
 LOW_POWER_SEGMENTS = [(5_351_500, 5_366_500, "60m 5351.5-5366.5 kHz segment (9.15 W ERP limit)")]
 AMP_NOT_AMPLIFYING = ("OFF", "QRP")
+AMP_MODE_CHECK_EVERY = 2.0   # seconds between reads of the amp's mode, to follow it
+TX_SEEN_WINDOW = 10.0   # s: an amp report this soon after the radio was seen keyed is expected
+OVER_5W = 5.0            # --max-power above this needs --accept-over-5w
+QRP_GROUPS = ("cw", "data", "ssb")
+QRP_GROUP_NAMES = {"cw": "CW", "data": "Data", "ssb": "SSB"}
+
+
+def qrp_max(args):
+    """The HR-50's QRP-mode maximum input (its manual): 5 W with the QSK board,
+    20 W with the T/R relay."""
+    return 5.0 if getattr(args, "qsk", False) else 20.0
+
+
+def qrp_group(mode):
+    """'cw', 'data' or 'ssb' (SSB, AM, FM and anything else) for a mode name."""
+    m = (mode or "").upper()
+    if "CW" in m:
+        return "cw"
+    if any(w in m for w in ("DATA", "PKT", "DIG", "RTTY", "PSK", "FSK")):
+        return "data"
+    return "ssb"
+
+
+def amp_category(mode):
+    """What the radio is set up for: 'OFF', 'QRP', or 'IN_LINE' (PTT, COR,
+    or unknown - treated as amplifying)."""
+    return mode if mode in ("OFF", "QRP") else "IN_LINE"
 AMP_PROBE_EVERY = 3.0  # s between "is the HR-50 on yet?" questions
 
 
@@ -275,21 +302,34 @@ class HR50:
             return None
         return r[4] == "1"
 
-    def amp_mode(self):
-        """Keying mode from 'HRRX;' (reply like 'RX,QRP,12M,27C,13.2V'):
-        'OFF', 'PTT', 'COR' or 'QRP', or None if it can't be read."""
+    def rx_status(self):
+        """'HRRX;' (reply like 'RX,QRP,12M,27C,13.2V') as {"mode", "temp",
+        "volts"}; mode is 'OFF', 'PTT', 'COR', 'QRP' or None. None if no
+        usable reply."""
         r = self.query("HRRX;", wait=0.7, prefix="RX")
-        if r:
-            parts = [x.strip().upper() for x in r.split(",")]
-            if len(parts) > 1 and parts[1] in ("OFF", "PTT", "COR", "QRP"):
-                return parts[1]
+        parts = [x.strip() for x in r.split(",")] if r else []
+        if len(parts) < 2:
+            return None
+        m = parts[1].upper()
+        st = {"mode": m if m in self.MODE_NAMES.values() else None}
+        if len(parts) >= 5:
+            st.update(temp=parts[3], volts=parts[4].rstrip("Vv"))
+        return st
+
+    def amp_mode(self, rx=None):
+        """Keying mode: 'OFF', 'PTT', 'COR' or 'QRP', or None if it can't be
+        read. rx: an rx_status() just read (saves asking again)."""
+        st = rx if rx is not None else self.rx_status()
+        if st and st["mode"]:
+            return st["mode"]
         r = self.query("HRMD;", wait=0.7)  # fallback: numeric mode
-        names = {str(v): k.upper() for k, v in self.MODES.items()}
-        return names.get(r[4:].strip()) if r else None
+        return self.MODE_NAMES.get(r[4:].strip()) if r else None
 
     # Values confirmed on the HR-50 with --ask (Dec 2026 firmware in use).
     MODES = {"off": 0, "ptt": 1, "cor": 2, "qrp": 3}
+    MODE_NAMES = {str(v): k.upper() for k, v in MODES.items()}
     ATU = {"bypass": 1, "active": 2}
+    ATU_NAMES = {v: k.upper() for k, v in ATU.items()}
 
     def set_and_check(self, cmd, value, name, label):
         """Send e.g. HRMD2; then read HRMD; back. Returns True if it took."""
@@ -318,13 +358,6 @@ class HR50:
 
     def tune_status(self):
         return self.query("HRTS;", wait=0.5)
-
-    def get_auto_report(self):
-        """HRRP setting (True/False), or None if the amp doesn't answer."""
-        r = self.query("HRRP;", wait=0.5)
-        if r is None or len(r) < 5 or r[4] not in "01":
-            return None
-        return r[4] == "1"
 
     def set_auto_report(self, on):
         self.send("HRRP%d;" % (1 if on else 0))
@@ -630,6 +663,20 @@ class Rigctld:
 
     def vfo_ops(self):
         return self.caps().get("vfo ops", "").split()
+
+    def firmware(self):
+        """The radio's firmware revisions, e.g. {"MCU": "02.88", "DSP": "01.12"};
+        {} if Stentor doesn't know how to read them on this radio. Elecraft:
+        RVM and RVD (99.99 = module not there, 00.00 = not answering)."""
+        if not self._elecraft():
+            return {}
+        got = {}
+        for code, name in (("M", "MCU"), ("D", "DSP")):
+            r = self.raw("RV%s;" % code)
+            m = re.match(r"RV%s(\d\d\.\d\d)" % code, r)
+            if m and m.group(1) not in ("99.99", "00.00"):
+                got[name] = m.group(1)
+        return got
 
     def band_number(self):
         """Elecraft band number (BN): 00 = 160m, 01 = 80m ... 09 = 10m, 10 = 6m."""
@@ -952,17 +999,19 @@ class RigctldProcess:
 # --------------------------------------------------------------------------
 # Tune cycle
 # --------------------------------------------------------------------------
-def enforce_max_power(rig, args, quiet=False, freq_age=0.0):
-    """If the radio is set above --max-power, turn it down. Returns the power
-    it's at afterwards (W), or None if it couldn't be read (logged unless
-    quiet). freq_age: see Rigctld._watts_per_level. Never raises."""
+def enforce_max_power(rig, args, quiet=False, freq_age=0.0, limit=None,
+                      what="the %g W limit"):
+    """If the radio is set above --max-power (or limit), turn it down. Returns
+    the power it's at afterwards (W), or None if it couldn't be read (logged
+    unless quiet). freq_age: see Rigctld._watts_per_level. Never raises."""
+    top = args.max_power if limit is None else limit
     try:
         p = rig.power(freq_age=freq_age)
-        if p > args.max_power + 0.05:
-            log.warning("%s power is %g W, above the %g W limit; setting it to %g W.",
-                        args.rig_name, p, args.max_power, args.max_power)
-            rig.set_power(args.max_power)
-            p = args.max_power
+        if p > top + 0.05:
+            log.warning("%s power is %g W, above %s; setting it to %g W.",
+                        args.rig_name, p, what % top, top)
+            rig.set_power(top)
+            p = top
         return p
     except RIG_ERRORS as e:
         if not quiet:
@@ -994,7 +1043,7 @@ def _tune(hr, rig, args, freq=None):
     if not _tune_allowed(hr, rig, args, freq):
         return None
     (old_mode, old_bw), old_power = rig.mode_bw(), rig.power()
-    if hr.amp_mode() != "OFF":
+    if hr.amp_mode() not in AMP_NOT_AMPLIFYING:
         old_power = min(old_power, args.max_power)  # amplifying: never above
     log.info("Tuning: %s at %g W for at most %g s (was %s, %g W)",
              args.tune_mode, args.tune_power, args.tune_seconds, old_mode, old_power)
@@ -1329,6 +1378,23 @@ def build_parser():
                     help="highest rig power allowed with the amp, in watts (default 1). "
                          "The program never sets more and turns the rig down if it "
                          "finds more.")
+    ap.add_argument("--accept-over-5w", action="store_true",
+                    help="needed for a --max-power above 5 W: more than 5 W into "
+                         "the HR-50 while it amplifies is at your own risk")
+    ap.add_argument("--qrp-atu", choices=["bypass", "active"], default=None,
+                    help="in QRP: bypass (the radio's own ATU: the --radio-stop-cmd "
+                         "commands, the HR-50's ATU bypassed) or active (the "
+                         "HR-50's ATU: the --radio-start-cmd commands, the HR-50's "
+                         "ATU active). No default: QRP is refused until it is set")
+    ap.add_argument("--qsk", action="store_true",
+                    help="the HR-50 has the QSK board installed (QRP maximum 5 W; "
+                         "without it, the T/R relay: 20 W)")
+    for grp, what in (("cw", "CW"), ("data", "data modes (DATA, PKT, DIG, RTTY)"),
+                      ("ssb", "SSB, AM, FM and anything else")):
+        ap.add_argument("--qrp-power-" + grp, type=float, default=None,
+                        help="radio power in watts while the amp is in QRP, for %s. "
+                             "Held there (never above). No default: QRP is refused "
+                             "in these modes until it is set" % what)
     ap.add_argument("--tune-power", type=float, default=1.0,
                     help="rig power in watts while tuning (default 1; never more "
                          "than --max-power)")
@@ -1361,6 +1427,10 @@ def build_parser():
                          "and SWR after every transmission (Last TX). Off by default: "
                          "with them on, the HR-50 was seen in earlier testing to miss "
                          "the start of transmissions in COR mode")
+    ap.add_argument("--hr50-off", action="store_true",
+                    help="HR-50 control off: at Start the amp is set OFF with its "
+                         "ATU bypassed (it must confirm), then left alone; the "
+                         "radio has no power limit")
     ap.add_argument("--tune-in-data", action="store_true",
                     help="allow automatic tunes while the radio is in a data mode "
                          "(DATA/PKT/DIG). Off by default, so the program never keys "
@@ -1434,6 +1504,22 @@ def check_args(args):
         setattr(args, opt, v)
     if args.max_power <= 0:
         return "--max-power must be more than 0"
+    if args.max_power > OVER_5W and not args.accept_over_5w:
+        return ("--max-power %g W: more than %g W into the HR-50 while it "
+                "amplifies is at your own risk. If that's what you want, add "
+                "--accept-over-5w (command line) or save it again in Settings "
+                "and accept the warning (window)." % (args.max_power, OVER_5W))
+    top = qrp_max(args)
+    for grp in QRP_GROUPS:
+        v = getattr(args, "qrp_power_" + grp, None)
+        if v is None:
+            continue
+        name = "QRP power for %s (--qrp-power-%s)" % (QRP_GROUP_NAMES[grp], grp)
+        if v <= 0:
+            return "%s must be more than 0." % name
+        if v > top + 1e-9:
+            return ("%s: %g W is above the HR-50's QRP maximum of %g W (%s)."
+                    % (name, v, top, "QSK board" if args.qsk else "T/R relay"))
     if args.tune_power > args.max_power:
         return ("--tune-power (%g W) can't be more than --max-power (%g W)"
                 % (args.tune_power, args.max_power))
@@ -1467,9 +1553,17 @@ class Follower:
         self.last_controls_read = 0.0
         self._ptt_shown_at = 0.0   # time of the PTT reading the window shows
         self.amp_waiting = False   # the amp didn't answer at Start: keep asking
+        self.amp_detached = False  # HR-50 control off: amp OFF + bypass, port closed
+        # HR-50 control off and the amp not answering (powered off): barefoot,
+        # no limit; it's set OFF as soon as it answers.
+        self.amp_off_silent = False
         self.last_amp_probe = 0.0
         self.dead_controls = set()      # control reads that failed: not polled
-        self.last_bypass_check = 0.0
+        self.last_amp_check = 0.0
+        # What the radio was last set up for: "OFF" (Stop commands, no limit),
+        # "IN_LINE" (Start commands, the limit) or "QRP" (the QRP setup).
+        self.radio_set_for = None
+        self.amp_unknown = False      # the amp's last mode check got no answer
         self.rtx = None                 # the radio's transmission being watched
         self.last_rtx_poll = 0.0
         self.radio_tune_at = None       # when Tune <radio> was pressed
@@ -1505,18 +1599,28 @@ class Follower:
         except (RIG_ERRORS + (serial.SerialException,)):
             pass
 
+    def _read_amp_mode(self, keep_if_none=False):
+        """The amp's keying mode from HRRX (with its temperature and voltage),
+        or HRMD if that doesn't answer; None if neither does. keep_if_none:
+        no answer leaves the last known mode shown (the loop's own check
+        sets it to unknown, so the limit applies)."""
+        st = self.hr.rx_status()
+        if st and "temp" in st:
+            self._set(temp=st["temp"], volts=st["volts"], amp_ok=True)
+        m = self.hr.amp_mode(rx=st)
+        if m is not None or not keep_if_none:
+            self._set(amp_mode=m)
+        return m
+
     def read_amp_status(self):
-        """Read keying mode, band, temperature, voltage and ATU state."""
-        r = self.hr.query("HRRX;", wait=0.7, prefix="RX")
-        if r:
-            parts = [x.strip() for x in r.split(",")]
-            if len(parts) >= 5:
-                self._set(amp_mode=parts[1].upper(), temp=parts[3],
-                          volts=parts[4].rstrip("Vv"), amp_ok=True)
+        """Read keying mode, temperature, voltage and ATU state."""
+        if not self.hr:
+            return
+        self._read_amp_mode(keep_if_none=True)
         a = self.hr.query("HRAT;", wait=0.7)
         if a:
-            atu = {v: k for k, v in HR50.ATU.items()}.get(int(a[4:]) if a[4:].isdigit() else -1)
-            self._set(atu=atu.upper() if atu else a[4:])
+            v = a[4:].strip()
+            self._set(atu=HR50.ATU_NAMES.get(int(v), v) if v.isdigit() else v)
 
     # ---- life cycle --------------------------------------------------------
     def start(self):
@@ -1538,22 +1642,40 @@ class Follower:
         if self.cur_band is None:
             self._set(amp_ok=False)
             self.amp_waiting = True
-            log.warning("*** The HR-50 doesn't answer: is it switched on? The %s "
-                        "stays at or below the %g W limit, and Stentor sets the amp "
-                        "up as soon as it answers. (Or check its port and baud "
-                        "rate.) ***", a.rig_name, a.max_power)
+            if a.hr50_off:
+                self._off_silent()
+            else:
+                log.warning("*** The HR-50 doesn't answer: is it switched on? The %s "
+                            "stays at or below the %g W limit, and Stentor sets the "
+                            "amp up as soon as it answers. (Or check its port and "
+                            "baud rate.) ***", a.rig_name, a.max_power)
         else:
             self._set(amp_ok=True)
             log.info("HR-50 is on band number %d", self.cur_band)
+            if a.hr50_off:     # HR-50 control off: never set up, just bypassed
+                self._detach_amp()
         log.info("%s power limit: %g W", a.rig_name, a.max_power)
         log.info("Never auto-tuning on: %s",
                  ", ".join(sorted(a.no_tune)) if a.no_tune else "(no bands)")
-        self.send_radio_cmd(a.radio_start_cmd, "start")
-        p = enforce_max_power(self.rig, a)
-        self._set(rig_power=p)
+        try:
+            fw = self.rig.firmware()
+        except RIG_ERRORS as e:
+            fw = {}
+            log.debug("Firmware read failed: %s", e)
+        if fw:
+            log.info("%s firmware: %s", a.rig_name,
+                     ", ".join("%s %s" % kv for kv in fw.items()))
+        self._set(rig_firmware=fw)
+        if self.amp_switched_off():   # HR-50 control off: set up barefoot
+            self.send_radio_cmd(a.radio_stop_cmd, "stop")
+            self.radio_set_for = "OFF"
+        else:
+            self.send_radio_cmd(a.radio_start_cmd, "start")
+            self.radio_set_for = "IN_LINE"
+        p = self._hold_power()   # the limit, unless the HR-50 control is off
         self.last_power_check = self.last_status_read = time.time()
         self.started = True
-        if not self.amp_waiting:
+        if not self.amp_waiting and not self.amp_detached:
             self._amp_at_start(p)  # after the radio is at its low power
             self._reports_off()
             self.read_amp_status()  # once at start; again after tunes and changes
@@ -1562,6 +1684,8 @@ class Follower:
         except RIG_ERRORS as e:
             log.warning("Could not read the %s's modes: %s", a.rig_name, e)
         self.read_rig_mode()
+        if not self.amp_waiting and not self.amp_detached:
+            self._follow_amp(self.status.get("amp_mode"))  # e.g. found in QRP
         self.read_controls()
 
     def _amp_to(self, mode, p):
@@ -1578,14 +1702,143 @@ class Follower:
         self.hr.set_mode(mode)
         return True
 
-    def _hold_power(self):
-        """The radio's power, turned down to the limit first unless the amp is
-        bypassed (OFF), when there is no limit. None if it can't be read."""
-        p = self._read_power() if self.amp_bypassed() else \
-            enforce_max_power(self.rig, self.args)
+    def _hold_power(self, quiet=False, freq_age=0.0):
+        """The radio's power, turned down first to the limit - or in QRP to
+        the QRP power for its mode - unless the amp is bypassed (OFF), when
+        there is no limit. None if it can't be read."""
+        if self.amp_bypassed():
+            return self._read_power(freq_age=freq_age)
+        q = self._qrp_cap()
+        self._set(qrp_cap=q[0] if q else None)
+        if q is not None:
+            p = enforce_max_power(self.rig, self.args, quiet=quiet, freq_age=freq_age,
+                                  limit=q[0], what="the QRP %s setting of %%g W" % q[1])
+        else:
+            p = enforce_max_power(self.rig, self.args, quiet=quiet, freq_age=freq_age)
         if p is not None:
             self._set(rig_power=p)
         return p
+
+    def _qrp_cap(self):
+        """(watts, mode name) while the radio is set up for QRP and the amp is
+        in QRP, else None (the limit applies)."""
+        if self.radio_set_for != "QRP" or self.status.get("amp_mode") != "QRP":
+            return None
+        g = qrp_group(self.status.get("rig_mode"))
+        w = getattr(self.args, "qrp_power_" + g, None)
+        return (w, QRP_GROUP_NAMES[g]) if w is not None else None
+
+    def _qrp_missing(self, mode=None):
+        """The QRP settings still empty for the radio's mode (names for the
+        log), or [] if QRP can be used."""
+        a = self.args
+        g = qrp_group(mode if mode is not None else self.status.get("rig_mode"))
+        miss = []
+        if not a.qrp_atu:
+            miss.append("Amp ATU in QRP")
+        if getattr(a, "qrp_power_" + g, None) is None:
+            miss.append("QRP power for %s" % QRP_GROUP_NAMES[g])
+        return miss
+
+    def _enter_qrp(self, panel):
+        """QRP: the amp to QRP first (it must confirm), then the radio: with
+        --qrp-atu bypass the Stop commands (its own ATU on) and the HR-50's ATU
+        bypassed; with active the Start commands (its ATU off) and the HR-50's
+        ATU active; then the QRP power for its mode. If a QRP setting is empty
+        it's refused - and an amp put in QRP on its front panel is set OFF.
+        panel: the amp went into QRP on its own (front panel)."""
+        a = self.args
+        miss = self._qrp_missing()
+        if miss:
+            log.warning("*** Not using QRP: fill in %s in Settings (Amplifier "
+                        "section) first.%s ***", " and ".join(miss),
+                        " The amp is in QRP, which Stentor didn't set; setting "
+                        "it OFF." if panel else "")
+            if panel:
+                self._amp_off_and_follow()
+            return False
+        if self.status.get("amp_mode") != "QRP":
+            if not self.hr.set_mode("qrp"):
+                self.read_amp_status()
+                return False
+            self.read_amp_status()
+            if self.status.get("amp_mode") != "QRP":
+                log.error("*** The amp didn't confirm QRP; the %s stays at or "
+                          "below %g W. ***", a.rig_name, a.max_power)
+                return False
+        if panel:
+            log.info("The amp is in QRP, which Stentor didn't set (front panel?); "
+                     "setting the %s up for QRP.", a.rig_name)
+        if a.qrp_atu == "bypass":
+            self.send_radio_cmd(a.radio_stop_cmd, "stop")
+        else:
+            self.send_radio_cmd(a.radio_start_cmd, "start")
+        self.hr.set_atu(a.qrp_atu)
+        self.radio_set_for = "QRP"
+        self._set_qrp_power()
+        self.read_amp_status()
+        return True
+
+    def _set_qrp_power(self):
+        """Set the radio to the QRP power for its mode (raised or lowered)."""
+        q = self._qrp_cap()
+        self._set(qrp_cap=q[0] if q else None)
+        if q is None:
+            return
+        try:
+            if abs(self.rig.power() - q[0]) > 0.05:
+                self.rig.set_power(q[0])
+            log.info("%s power set to %g W (QRP, %s).", self.args.rig_name, q[0], q[1])
+        except RIG_ERRORS as e:
+            log.warning("Could not set the %s's QRP power: %s", self.args.rig_name, e)
+        self._read_power()
+
+    def _amp_off_and_follow(self):
+        """The amp to OFF; once it confirms, the radio Stop commands."""
+        if self.hr.set_mode("off"):
+            self.read_amp_status()
+            if self.amp_bypassed():
+                self._radio_for_amp(in_line=False)
+                self.radio_set_for = "OFF"
+                return True
+        self.read_amp_status()
+        return False
+
+    def _follow_amp(self, mode):
+        """Set the radio up for the amp's mode, if it isn't already: OFF - the
+        Stop commands; QRP - see _enter_qrp; PTT, COR (or unknown) - the
+        limit at once, then the Start commands."""
+        if self.amp_detached or not self.hr:
+            return
+        if mode is None:
+            # No answer (it may be busy transmitting): unknown, so the limit
+            # applies (see _hold_power), but nothing is sent to the radio - its
+            # commands mid-transmission would do more harm than good.
+            self.amp_unknown = True
+            return
+        cat = amp_category(mode)
+        if cat == self.radio_set_for:
+            if self.amp_unknown and cat == "QRP":
+                self._set_qrp_power()   # the limit held it down meanwhile
+            self.amp_unknown = False
+            return
+        self.amp_unknown = False
+        a = self.args
+        if cat == "QRP":
+            self._enter_qrp(panel=True)
+        elif cat == "OFF":
+            log.info("The amp is OFF; setting the %s up without it.", a.rig_name)
+            self._radio_for_amp(in_line=False)
+            self.radio_set_for = "OFF"
+        else:
+            p = enforce_max_power(self.rig, a)   # first: it may be amplifying now
+            self._set(rig_power=p)
+            log.info("The amp is %s; setting the %s up for it.",
+                     "in %s mode" % mode if mode else "in an unknown mode",
+                     a.rig_name)
+            self._radio_for_amp(in_line=True)
+            self.radio_set_for = "IN_LINE"
+            self._hold_power()
 
     def _look_for_amp(self, now):
         """The HR-50 didn't answer at Start (switched off?): ask it every few
@@ -1603,6 +1856,12 @@ class Follower:
         a = self.args
         self.amp_waiting = False
         self._set(amp_ok=True)
+        if a.hr50_off:
+            log.info("The HR-50 answers now; setting it OFF (HR-50 control off).")
+            if self._detach_amp():
+                self._radio_for_amp(in_line=False)
+                self.radio_set_for = "OFF"
+            return
         log.info("The HR-50 answers now (band number %d); setting it up.", band)
         p = enforce_max_power(self.rig, a)
         self._set(rig_power=p)
@@ -1612,6 +1871,7 @@ class Follower:
         self._amp_at_start(p)
         self._reports_off()
         self.read_amp_status()
+        self._follow_amp(self.status.get("amp_mode"))
 
     def _amp_at_start(self, p):
         """--amp-mode / --atu at Start; p is the radio's power after the start
@@ -1629,6 +1889,8 @@ class Follower:
         a = self.args
         if not (a.stop_amp_mode or a.stop_atu):
             return True
+        if self.amp_switched_off():
+            return True  # HR-50 control off: already OFF (or powered off)
         if not self.hr:
             log.warning("The HR-50 isn't open; can't set its mode for Stop.")
             return not a.stop_amp_mode
@@ -1671,6 +1933,11 @@ class Follower:
             log.error("Could not send the %s commands: %s", when, e)
 
     def _reports_off(self, why=None):
+        if not self.hr:
+            return
+        self._set_reports(why)
+
+    def _set_reports(self, why=None):
         """Set the amp's automatic transmit reports for the session: off, or on
         with --tx-reports (Last TX). With them on, the HR-50 was seen in earlier
         testing to miss the start of transmissions in COR mode, so they're off by
@@ -1721,9 +1988,111 @@ class Follower:
             self.rigctld = None
 
     # ---- actions (for the GUI) ----------------------------------------------
+    def stop_amp(self):
+        """HR-50 control off: the amp to OFF with its ATU bypassed (it must
+        confirm OFF), then let go of its port. The radio keeps running, without
+        the power limit, and the amp is left alone until start_amp()."""
+        if self.amp_switched_off() or not self.hr:
+            return
+        if self.status.get("tuning"):
+            log.warning("Not stopping the HR-50 control while tuning.")
+            return
+        if self.rig.ptt():
+            log.warning("Not stopping the HR-50 control while transmitting.")
+            return
+        silent = self.amp_waiting or self.hr.get_band(tries=1) is None
+        if silent or self._detach_amp():
+            if silent:
+                self._off_silent()
+            self._radio_for_amp(in_line=False)
+            self.radio_set_for = "OFF"
+
+    def _detach_amp(self):
+        """The amp to OFF with its ATU bypassed; once it confirms OFF, close
+        its port and leave it alone (no power limit). True if done."""
+        a = self.args
+        if not self.hr.set_mode("off"):
+            log.error("*** The HR-50 didn't confirm OFF; its control stays on (and "
+                      "the %s at or below %g W). ***", a.rig_name, a.max_power)
+            self.read_amp_status()
+            return False
+        self.hr.set_atu("bypass")
+        if a.tx_reports:
+            try:
+                self.hr.set_auto_report(False)
+            except serial.SerialException:
+                pass
+        self.hr.close()
+        self.hr = None
+        self.amp_detached = True
+        self.amp_off_silent = False
+        self.amp_waiting = False
+        self.args.hr50_off = True
+        self.radio_set_for = None   # the caller sends the Stop commands
+        self._set(amp_detached=True, amp_ok=None, amp_mode="OFF", atu="BYPASS",
+                  tuning=False)
+        log.info("HR-50 control off: the amp is OFF with its ATU bypassed, and "
+                 "Stentor has let go of its port. No power limit on the %s until "
+                 "the HR-50 control is on again.", a.rig_name)
+        return True
+
+    def start_amp(self):
+        """HR-50 control on: open its port again and carry on with it as it is - its
+        mode and ATU aren't changed. Band following resumes, and the power
+        limit applies again unless the amp is OFF."""
+        a = self.args
+        if self.amp_off_silent:
+            # Back on, but the amp still doesn't answer: the limit at once and
+            # the Start commands, then set up as soon as it answers.
+            self.amp_off_silent = False
+            a.hr50_off = False
+            self._set(amp_detached=False, amp_ok=False)
+            p = enforce_max_power(self.rig, a)
+            self._set(rig_power=p)
+            self._radio_for_amp(in_line=True)
+            self.radio_set_for = "IN_LINE"
+            self._hold_power()
+            log.warning("*** HR-50 control on, but the HR-50 doesn't answer: the "
+                        "%s stays at or below %g W until it does. ***",
+                        a.rig_name, a.max_power)
+            return
+        if not self.amp_detached:
+            return
+        hr = HR50(a.port, a.baud, a.startup_wait)  # may raise SerialException
+        band = hr.get_band()
+        if band is None:
+            hr.close()
+            log.warning("*** The HR-50 doesn't answer: is it switched on? Its "
+                        "control stays off. ***")
+            return
+        a.hr50_off = False
+        self.hr = hr
+        self.amp_detached = False
+        self.cur_band = band
+        self._set(amp_detached=False, amp_ok=True, amp_mode=None, atu=None)
+        self.read_amp_status()       # its mode and ATU, as they are
+        self._reports_off()          # transmit reports as set (Last TX)
+        self.radio_set_for = "OFF"   # set up barefoot while the control was off
+        self._follow_amp(self.status.get("amp_mode"))
+        self.sent_freq = None        # send it the frequency and band again
+        self.first = True            # no automatic tune for that one
+        log.info("HR-50 control on: amp left in %s, ATU %s.",
+                 self.status.get("amp_mode") or "an unknown mode",
+                 (self.status.get("atu") or "unknown").title())
+
+    def _amp_stopped(self, what):
+        """True (and says so) if the HR-50 control is off."""
+        if self.amp_switched_off():
+            log.warning("Not %s: the HR-50 control is off (switch it on first).",
+                        what)
+            return True
+        return False
+
     def tune_here(self):
         """Tune now at the current frequency (a deliberate request, so it also
         works on --no-tune bands; the 60m segment rule still applies)."""
+        if self._amp_stopped("tuning the HR-50"):
+            return
         f = self.sent_freq or self.pending
         if not f or self._amp_band(f)[0] is None:
             log.warning("No HR-50 band frequency yet; can't tune.")
@@ -1748,7 +2117,7 @@ class Follower:
         if self.rig.ptt():
             log.warning("Not starting a %s tune while transmitting.", a.rig_name)
             return
-        mode = self.hr.amp_mode()
+        mode = "OFF" if self.amp_detached else self.hr.amp_mode()
         self._set(amp_mode=mode)
         if mode != "OFF":
             log.warning("*** Not tuning the %s: the amp is %s. The %s tunes at its own "
@@ -1848,10 +2217,18 @@ class Follower:
         amp reported, so one keyed by something else stands out."""
         if self.rig.keyed:
             return  # PTT button: expected
+        seen = getattr(self.rig, "keyed_seen_at", 0) or 0
+        if time.time() - seen <= TX_SEEN_WINDOW:
+            # Keyed by another program (VARA, fldigi...) but seen on the radio:
+            # expected, so not in the log each time.
+            log.debug("Amp reported a transmission the %s was seen making: %s",
+                      self.args.rig_name, describe_hrmx(mx))
+            return
         ago = ("%.0f s ago" % (time.time() - self.rig.last_unkey)
                if self.rig.last_unkey else "never, this run")
-        log.info("Amp reported a transmission Stentor didn't key (Stentor last "
-                 "unkeyed the radio %s): %s", ago, describe_hrmx(mx))
+        log.info("Amp reported a transmission Stentor didn't key and didn't see "
+                 "the %s make (Stentor last unkeyed the radio %s): %s",
+                 self.args.rig_name, ago, describe_hrmx(mx))
 
     def read_controls(self):
         """Read the radio buttons' states (each on its own: one the radio
@@ -1926,9 +2303,29 @@ class Follower:
         self.read_rig_mode()
 
     def amp_bypassed(self):
-        """True only when the amp is known to be OFF (bypassed). Only then may
-        the radio run above the power limit."""
-        return self.status.get("amp_mode") == "OFF"
+        """True only when the amp is known to be OFF (bypassed), or its control
+        is off (which puts it OFF, or it's powered off). Only then may the radio
+        run above the power limit."""
+        return self.amp_switched_off() or self.status.get("amp_mode") == "OFF"
+
+    def amp_switched_off(self):
+        """The HR-50 control is off: the amp confirmed OFF and let go of, or not
+        answering (powered off) and to be set OFF when it does."""
+        return self.amp_detached or self.amp_off_silent
+
+    def _off_silent(self):
+        """HR-50 control off, but the amp doesn't answer (powered off): run the
+        radio barefoot (the caller sends the Stop commands). It's still looked
+        for, and set OFF as soon as it answers."""
+        self.amp_off_silent = True
+        self.amp_waiting = True
+        self.args.hr50_off = True
+        self._set(amp_detached=True, amp_ok=False, amp_mode=None, atu=None,
+                  tuning=False)
+        log.warning("The HR-50 doesn't answer (powered off?). The HR-50 control is "
+                    "off, so the %s runs without the amp and without the power "
+                    "limit. If the amp is switched on, Stentor sets it OFF within "
+                    "a few seconds.", self.args.rig_name)
 
     def command_button(self, label, text, amp=""):
         """One of your own buttons: send its radio commands. amp "" holds the
@@ -1944,7 +2341,10 @@ class Follower:
         if self.rig.ptt():
             log.warning("Not sending %r while the %s is transmitting.", label, a.rig_name)
             return
-        if amp == "off":
+        if amp == "on" and self._amp_stopped("sending %r" % label):
+            return
+        if amp == "off" and self.hr and not self.amp_switched_off():
+            # (HR-50 control off: already OFF, or powered off)
             self.hr.set_mode("off")
             self.hr.set_atu("bypass")
             self.read_amp_status()
@@ -1955,6 +2355,10 @@ class Follower:
                 return
         if text:
             self._send_button(label, text)
+        if amp == "off":
+            self.radio_set_for = "OFF"
+        elif amp == "on":
+            self.radio_set_for = "IN_LINE"
         # A button may have set the radio higher. Amp On: turn it down even if
         # the amp is bypassed now, since it's about to amplify.
         if amp == "on":
@@ -1994,10 +2398,31 @@ class Follower:
     def read_rig_mode(self):
         try:
             mode, bw = self.rig.mode_bw()
+            before = self.status.get("rig_mode")
             self._set(rig_mode=mode, rig_bw=bw, rig_filters=self.filter_choices(mode))
         except RIG_ERRORS:
-            pass
-        self.last_mode_read = time.time()
+            return
+        finally:
+            self.last_mode_read = time.time()
+        if (before and qrp_group(before) != qrp_group(mode)
+                and self.radio_set_for == "QRP"
+                and self.status.get("amp_mode") == "QRP"):
+            self._qrp_mode_changed(mode)
+
+    def _qrp_mode_changed(self, mode):
+        """In QRP the radio's mode changed group (CW, Data, SSB): its QRP
+        power - or, if that one is empty, the amp OFF."""
+        miss = self._qrp_missing(mode)
+        if miss:
+            log.warning("*** The %s is now in %s, but %s is empty in Settings "
+                        "(Amplifier section); setting the amp OFF. ***",
+                        self.args.rig_name, mode, " and ".join(miss))
+            try:
+                self._amp_off_and_follow()
+            except serial.SerialException:
+                pass
+            return
+        self._set_qrp_power()
 
     def filter_choices(self, mode):
         """Filter widths to offer for a mode (Hz): the KX2's and KX3's own
@@ -2081,18 +2506,41 @@ class Follower:
             log.info("%s filter set to %d Hz.", self.args.rig_name, int(hz))
 
     def set_amp_mode(self, name):
+        """The amp's Mode buttons, with the radio set to match:
+        PTT/COR: the radio Start commands (KX2: its ATU off, 1 W) and the power
+        limit first, then the amp; QRP: see _enter_qrp; OFF: the amp first,
+        then (once it confirms OFF) the radio Stop commands (KX2: its ATU on,
+        5 W)."""
+        if self._amp_stopped("changing the amp's mode"):
+            return
         if self.rig.ptt():
             log.warning("Not changing the amp's mode while transmitting.")
             return
-        # Amplifying from bypass: turn the radio down first.
-        p = enforce_max_power(self.rig, self.args) \
-            if name.upper() not in AMP_NOT_AMPLIFYING else None
-        if p is not None:
-            self._set(rig_power=p)
-        self._amp_to(name, p)
+        mode = name.upper()
+        if mode == "OFF":
+            self._amp_off_and_follow()
+        elif mode == "QRP":
+            self._enter_qrp(panel=False)
+        else:  # amplifying: turn the radio down first
+            self._radio_for_amp(in_line=True)
+            self.radio_set_for = "IN_LINE"
+            p = enforce_max_power(self.rig, self.args)
+            if p is not None:
+                self._set(rig_power=p)
+            self._amp_to(name, p)
         self.read_amp_status()
+        self._read_power()
+
+    def _radio_for_amp(self, in_line):
+        """The radio Start commands when the amp goes into line (KX2: its ATU
+        off, 1 W), the Stop commands when it goes out (ATU on, 5 W)."""
+        a = self.args
+        self.send_radio_cmd(a.radio_start_cmd if in_line else a.radio_stop_cmd,
+                            "start" if in_line else "stop")
 
     def set_atu(self, name):
+        if self._amp_stopped("changing the amp's ATU"):
+            return
         if self.rig.ptt():
             log.warning("Not changing the ATU while transmitting.")
             return
@@ -2152,6 +2600,8 @@ class Follower:
                             "program. Retrying...", self.rig.name, e)
             return 2.0
         except serial.SerialException as e:
+            if not self.hr:
+                return a.poll
             self._set(amp_ok=False)
             log.warning("Serial problem (%s); reopening %s in 3 s...", e, a.port)
             time.sleep(3)
@@ -2168,7 +2618,7 @@ class Follower:
         try:
             # Anything the amp sends unasked is discarded - but a transmit report
             # means its automatic reports are on, which they shouldn't be.
-            msgs = self.hr.read_messages()
+            msgs = self.hr.read_messages() if self.hr else []
             mx = [m for m in msgs if m.startswith("HRMX")]
             if mx and self.args.tx_reports and not self.hr.in_tune:
                 rep = parse_hrmx(mx[-1])
@@ -2205,23 +2655,23 @@ class Follower:
             self.read_controls()  # follows buttons pressed on the radio
         if now - self.last_power_check >= a.power_check:
             self.last_power_check = now
-            if self.amp_bypassed() and now - self.last_bypass_check >= 5:
-                # Bypassed with no limit: make sure it still is (someone may
-                # switch the amp on at its front panel), while not transmitting.
-                self.last_bypass_check = now
+            if (self.hr and not self.amp_waiting and not self.status.get("tuning")
+                    and now - self.last_amp_check >= AMP_MODE_CHECK_EVERY):
+                # Follow the amp: its mode may be changed on its front panel.
+                # Only while not transmitting (it doesn't answer then).
+                self.last_amp_check = now
                 try:
-                    if not self.rig.ptt(max_age=1.0):
+                    # A read from this pass (Last TX's) will do: the amp's
+                    # own reply takes about as long.
+                    if not self.rig.ptt(max_age=0.6):
                         # No answer -> unknown -> the limit applies again.
-                        self._set(amp_mode=self.hr.amp_mode())
+                        m = self._read_amp_mode()
+                        self._follow_amp(m)
                 except RIG_ERRORS:
                     pass
             # This pass read the frequency a moment ago: reuse it (0.6 s).
-            if self.amp_bypassed():
-                self._read_power(freq_age=0.6)
-            else:  # quiet: the next frequency poll reports rigctld problems
-                p = enforce_max_power(self.rig, a, quiet=True, freq_age=0.6)
-                if p is not None:
-                    self._set(rig_power=p)
+            # quiet: the next frequency poll reports rigctld problems.
+            self._hold_power(quiet=True, freq_age=0.6)
         if a.status_every > 0 and now - self.last_status_read >= a.status_every:
             self.last_status_read = now
             try:
@@ -2247,6 +2697,10 @@ class Follower:
 
     def _act_on(self, f):
         a, hr = self.args, self.hr
+        if self.amp_switched_off():   # HR-50 control off: just note the band
+            self.sent_freq, self.first = f, False
+            self._set(band=band_for(f)[1])
+            return
         band, name, ham = self._amp_band(f)
         # Mark this frequency as handled *before* doing anything that can fail.
         # Otherwise a rigctld timeout in the middle (e.g. during a tune)
