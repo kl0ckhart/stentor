@@ -12,7 +12,7 @@
 # It only writes those files; nothing in the Stentor folder changes. Run it again
 # after moving the Stentor folder or the Python. To remove: delete
 # ~/Applications/Stentor.app (macOS) or ~/.local/share/applications/stentor.desktop
-# and ~/.local/share/icons/stentor.png (Linux).
+# and the stentor.png files in ~/.local/share/icons/hicolor/*/apps (Linux).
 set -e
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -51,19 +51,8 @@ cd "$DIR"
 exec "$PY" "$DIR/stentor_gui.py" >> "\$HOME/Library/Logs/Stentor.log" 2>&1
 EOF
     chmod +x "$APP/Contents/MacOS/Stentor"
-    if [ -f "$DIR/stentor_icon.png" ]; then
-        SET="$(mktemp -d)/stentor.iconset"
-        mkdir -p "$SET"
-        for s in 16 32 128 256 512; do
-            sips -z $s $s "$DIR/stentor_icon.png" --out "$SET/icon_${s}x${s}.png" >/dev/null
-            d=$((s * 2))
-            if [ $d -le 1024 ]; then
-                sips -z $d $d "$DIR/stentor_icon.png" \
-                    --out "$SET/icon_${s}x${s}@2x.png" >/dev/null
-            fi
-        done
-        iconutil -c icns "$SET" -o "$APP/Contents/Resources/stentor.icns"
-        rm -rf "$(dirname "$SET")"
+    if [ -f "$DIR/icons/stentor.icns" ]; then
+        cp "$DIR/icons/stentor.icns" "$APP/Contents/Resources/stentor.icns"
     fi
     cat > "$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -88,12 +77,18 @@ EOF
     ;;
 Linux)
     APPS="$HOME/.local/share/applications"
-    ICONS="$HOME/.local/share/icons"
-    mkdir -p "$APPS" "$ICONS"
+    ICONS="$HOME/.local/share/icons/hicolor"
+    mkdir -p "$APPS"
+    rm -f "$HOME/.local/share/icons/stentor.png"  # the single icon older versions put there
     ICON=utilities-terminal
-    if [ -f "$DIR/stentor_icon.png" ]; then
-        cp "$DIR/stentor_icon.png" "$ICONS/stentor.png"
-        ICON="$ICONS/stentor.png"
+    if [ -d "$DIR/icons/linux" ]; then
+        for f in "$DIR"/icons/linux/*x*.png; do
+            s="$(basename "$f" .png)"
+            mkdir -p "$ICONS/$s/apps"
+            cp "$f" "$ICONS/$s/apps/stentor.png"
+        done
+        touch "$ICONS"  # so the menu notices the new icons
+        ICON=stentor
     fi
     cat > "$APPS/stentor.desktop" <<EOF
 [Desktop Entry]

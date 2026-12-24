@@ -51,7 +51,7 @@ Safety notes
   * Every rigctld call has a timeout, and unkeying is retried.
 """
 
-__version__ = "0.9.7"
+__version__ = "0.9.9"
 
 import argparse
 import atexit
@@ -100,6 +100,11 @@ BANDS = [
 LOW_POWER_SEGMENTS = [(5_351_500, 5_366_500, "60m 5351.5-5366.5 kHz segment (9.15 W ERP limit)")]
 AMP_NOT_AMPLIFYING = ("OFF", "QRP")
 AMP_MODE_CHECK_EVERY = 2.0   # seconds between reads of the amp's mode, to follow it
+# ...but only once the radio has been idle this long (no transmission seen, no
+# amp transmit report): a question to the HR-50 as a transmission starts can
+# hang it in transmit (seen 2026-12-22). In use, its reports give its mode.
+AMP_IDLE_BEFORE_CHECK = 10.0
+_UNREAD = object()
 TX_SEEN_WINDOW = 10.0   # s: an amp report this soon after the radio was seen keyed is expected
 OVER_5W = 5.0            # --max-power above this needs --accept-over-5w
 QRP_GROUPS = ("cw", "data", "ssb")
@@ -316,10 +321,10 @@ class HR50:
             st.update(temp=parts[3], volts=parts[4].rstrip("Vv"))
         return st
 
-    def amp_mode(self, rx=None):
+    def amp_mode(self, rx=_UNREAD):
         """Keying mode: 'OFF', 'PTT', 'COR' or 'QRP', or None if it can't be
-        read. rx: an rx_status() just read (saves asking again)."""
-        st = rx if rx is not None else self.rx_status()
+        read. rx: an rx_status() just read, even None (saves asking again)."""
+        st = self.rx_status() if rx is _UNREAD else rx
         if st and st["mode"]:
             return st["mode"]
         r = self.query("HRMD;", wait=0.7)  # fallback: numeric mode
@@ -1560,6 +1565,7 @@ class Follower:
         self.last_amp_probe = 0.0
         self.dead_controls = set()      # control reads that failed: not polled
         self.last_amp_check = 0.0
+        self.last_amp_report = 0.0    # when the amp last sent a transmit report
         # What the radio was last set up for: "OFF" (Stop commands, no limit),
         # "IN_LINE" (Start commands, the limit) or "QRP" (the QRP setup).
         self.radio_set_for = None
@@ -1598,6 +1604,13 @@ class Follower:
             self.read_amp_status()  # right after a tune the amp is receiving
         except (RIG_ERRORS + (serial.SerialException,)):
             pass
+
+    def _radio_idle_for(self, now):
+        """Seconds since the radio was last seen transmitting or the amp last
+        reported a transmission (0 while Stentor has it keyed)."""
+        if self.rig.keyed:
+            return 0.0
+        return now - max(self.rig.keyed_seen_at, self.last_amp_report)
 
     def _read_amp_mode(self, keep_if_none=False):
         """The amp's keying mode from HRRX (with its temperature and voltage),
@@ -2212,12 +2225,15 @@ class Follower:
         except ValueError:
             pass
 
-    def _note_tx(self, mx):
+    def _note_tx(self, mx, prev_report=0.0):
         """Say whether this program had the radio keyed for a transmission the
-        amp reported, so one keyed by something else stands out."""
+        amp reported, so one keyed by something else stands out.
+        prev_report: when the amp sent the report before this one."""
         if self.rig.keyed:
             return  # PTT button: expected
-        seen = getattr(self.rig, "keyed_seen_at", 0) or 0
+        seen = max(getattr(self.rig, "keyed_seen_at", 0) or 0, prev_report or 0)
+        # Seen keyed lately, or part of a run of reports (a session's short
+        # acknowledgements can be too brief for the PTT reading to catch).
         if time.time() - seen <= TX_SEEN_WINDOW:
             # Keyed by another program (VARA, fldigi...) but seen on the radio:
             # expected, so not in the log each time.
@@ -2625,8 +2641,13 @@ class Follower:
                 self._set(last_tx={"time": time.time(), "freq": self.sent_freq,
                                    "report": rep})
                 self._temp_volts_from(rep)
+                prev_report = self.last_amp_report
+                self.last_amp_report = time.time()
+                k = rep.get("K", "").upper()
+                if k in HR50.MODE_NAMES.values():
+                    self._set(amp_mode=k)   # its mode, without asking it
                 log.debug("Last TX: %s", mx[-1])
-                self._note_tx(mx[-1])
+                self._note_tx(mx[-1], prev_report)
             elif (mx and not self.hr.in_tune
                     and time.time() - self.last_reports_off > 10):
                 self.last_reports_off = time.time()
@@ -2656,9 +2677,11 @@ class Follower:
         if now - self.last_power_check >= a.power_check:
             self.last_power_check = now
             if (self.hr and not self.amp_waiting and not self.status.get("tuning")
-                    and now - self.last_amp_check >= AMP_MODE_CHECK_EVERY):
+                    and now - self.last_amp_check >= AMP_MODE_CHECK_EVERY
+                    and self._radio_idle_for(now) >= AMP_IDLE_BEFORE_CHECK):
                 # Follow the amp: its mode may be changed on its front panel.
-                # Only while not transmitting (it doesn't answer then).
+                # Only once the radio has been idle a while (see
+                # AMP_IDLE_BEFORE_CHECK), and not transmitting.
                 self.last_amp_check = now
                 try:
                     # A read from this pass (Last TX's) will do: the amp's

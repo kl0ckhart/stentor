@@ -3,6 +3,30 @@
 All versions were tested with an Elecraft KX2, a HobbyPCB Hardrock-50 and
 Hamlib 4.7.2 on macOS unless noted.
 
+## 0.9.9
+
+- "Amp reported a transmission Stentor didn't key and didn't see" is no longer
+  logged for a report that comes within 10 s of the one before: VARA's short
+  acknowledgements can be too brief for the PTT reading to catch.
+- New icons, in an `icons` folder (replacing `stentor_icon.png`): `make_app.sh`
+  puts `stentor.icns` in the Mac app and the Linux sizes (16–512 px) in
+  `~/.local/share/icons/hicolor`, and the window uses them too. Run
+  `make_app.sh` again to get them. On Linux it removes the old
+  `~/.local/share/icons/stentor.png`.
+- README: the 0.9.8 hang fix confirmed in Winlink and VarAC sessions on macOS
+  and Xubuntu; a note on MacWinlink Helper stopping `rigctld`.
+
+## 0.9.8
+
+- The amp isn't asked its mode while the radio is in use: only once the radio
+  has been idle 10 s. A question arriving as a VARA transmission started hung
+  the HR-50 in transmit until it was powered off. While in use, the mode comes
+  from the amp's transmit reports.
+- Fixed: with the amp not answering, Stentor asked HRRX twice before HRMD.
+- Settings fits small screens (e.g. an 11" MacBook Air under Xubuntu,
+  1366×768): the Defaults, Cancel and Save buttons stay at the bottom, always
+  visible, and the settings above them scroll when they don't fit.
+
 ## 0.9.7
 
 - The radio can be used without the amp powered on: with the HR-50 switch

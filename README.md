@@ -1,4 +1,4 @@
-# Stentor (version 0.9.7, beta)
+# Stentor (version 0.9.9, beta)
 
 *Named for Stentor, the herald in Homer's Iliad whose voice was as loud as fifty
 men: the radio's voice, made louder by the Hardrock-50.*
@@ -65,9 +65,16 @@ An Elecraft KX2 and a HobbyPCB Hardrock-50, through Hamlib 4.7.2 on macOS
   a setting empty; a QRP power above 5 W refused with the QSK board selected.
 - The over-5 W warning for the power limit with the amp.
 - Temp and Volts, the amp's Last Tune and Last TX, including during VARA
-  sessions on 15m and 40m, with only unexpected transmissions logged.
+  sessions on 80m, 40m, 20m and 15m, with only unexpected transmissions logged.
+- Winlink (VARA HF) and VarAC sessions on 0.9.8 on macOS and Xubuntu, hours
+  at a time, with no amp hangs: the amp isn't asked anything while the radio
+  is in use, and an amp check that gets no answer sends the radio nothing.
 - rigctld logging, the firmware line (matches the KX2's own FW REVS), and the
   double-click app on macOS.
+- Linux, partly: Xubuntu on an 11" MacBook Air, with Ubuntu's Hamlib 4.6.5
+  (`/usr/bin/rigctld`, ports `/dev/ttyUSB0` and `/dev/ttyUSB1`). Start, the
+  power limit, band following, the amp's mode, and the Winlink (Pat with
+  VARA HF) and VarAC sessions above.
 
 There is also an automated test suite (see Tests) built from that radio's and
 amp's replies.
@@ -76,13 +83,14 @@ amp's replies.
 
 - HR50 On following the "Amp ATU at Start and HR50 On" setting (0.8.5).
 - QRP with "Amp ATU in QRP" set to Active (the HR-50's ATU in QRP).
-- The 0.9.6 changes: fewer questions to the radio, and no radio commands when
-  an amp mode check gets no answer.
 - The radio's power and transmit readings (Radio section's Last TX) during a
   long carrier: once, a long key-down showed only 1-2 seconds of transmit and
   0 W.
-- The Linux launcher made by `make_app.sh`.
-- Linux (Ubuntu) in general, and any radio other than the KX2.
+- The Linux launcher made by `make_app.sh`, and the new icons (0.9.9) in the
+  Mac app, the Linux menu and the window.
+- The rest of Linux: the Settings window on a small screen (scrolling, buttons
+  in view), and the other features listed above.
+- Any radio other than the KX2.
 
 **Simulated, not on real radios:** the KX3, IC-705 and FTX-1 (Field Head),
 each through the real `rigctld` of Hamlib 4.7.2 against a simulated radio that
@@ -134,10 +142,11 @@ reads at or below the limit.
   second. A tune puts back the mode and filter it found.
 - **Transmissions Stentor didn't key or see:** with Last TX on, a transmit
   report the amp sends when Stentor hasn't keyed the radio, and hasn't seen it
-  transmitting in the last 10 seconds, is logged as "Amp reported a
-  transmission Stentor didn't key and didn't see the KX2 make", with how long
-  ago Stentor last unkeyed it. Transmissions keyed by VARA, fldigi and the like
-  are seen on the radio, so they aren't logged each time.
+  transmitting in the last 10 seconds, and no other report came in those 10
+  seconds, is logged as "Amp reported a transmission Stentor didn't key and
+  didn't see the KX2 make", with how long ago Stentor last unkeyed it.
+  Transmissions keyed by VARA, fldigi and the like are seen on the radio or
+  come in a run of reports, so they aren't logged each time.
 - **Last TX (optional, off by default):** power and SWR after every
   transmission, from the amp's automatic transmit reports (Settings → Amplifier
   → "Amp transmit reports", or `--tx-reports`). In earlier testing the HR-50
@@ -170,10 +179,16 @@ reads at or below the limit.
   whenever the amp may amplify. Only while the amp is known to be OFF (bypassed)
   is there no limit; in QRP the QRP power for the mode is the limit (see
   below). A limit above 5 W needs you to accept a warning (see below).
-- **Follows the amp.** Every 2 seconds, while the radio isn't transmitting,
-  Stentor asks the amp its mode. (To check the radio isn't transmitting, it
-  reuses Last TX's PTT reading from the same moment rather than asking the
-  radio again.) If it was changed on the amp's front panel,
+- **Follows the amp.** Every 2 seconds, once the radio has been idle for 10
+  seconds (no transmission seen, no transmit report from the amp), Stentor
+  asks the amp its mode. It doesn't ask while the radio is in use: a question
+  arriving as a transmission starts once hung the HR-50 in transmit until it
+  was powered off. While in use, each transmit report gives the amp's mode
+  instead (with "Amp transmit reports" on). (To check the radio isn't
+  transmitting, it reuses Last TX's PTT reading from the same moment rather
+  than asking the radio again.) A change on the amp's front panel during a
+  busy session is noticed at its next transmit report, or 10 seconds after
+  the session goes quiet. If it was changed on the amp's front panel,
   the radio is set to match, as with the Mode buttons below. If the amp
   doesn't answer, its mode counts as unknown and the limit applies at once,
   but no commands are sent to the radio (it may be transmitting); in QRP, the
@@ -257,7 +272,7 @@ reads at or below the limit.
 ## Setup
 
 1. Make a folder and put `stentor.py`, `stentor_gui.py`, `make_app.sh`,
-   `stentor_icon.png`, this README and the `tests` folder in it:
+   this README and the `icons` and `tests` folders in it:
    ```bash
    mkdir -p ~/stentor
    ```
@@ -360,6 +375,11 @@ other programs to Hamlib's **NET rigctl** (model 2) at `127.0.0.1:4532`.
   some other way (e.g. in Terminal) is used as it is and never stopped.
 - `rigctld` is started with `-T 127.0.0.1`, so both `127.0.0.1` and `localhost`
   work.
+- **MacWinlink:** if the log shows `rigctld: ... caught signal 15` right after
+  MacWinlink starts, with no "Stopping rigctld." before it, something else
+  stopped `rigctld`. Here that went away with a MacWinlink Helper update
+  (December 2026); until you update, start MacWinlink first, or press Stop
+  and then Start.
 
 **fldigi:** Configure → Rig Control → Hamlib: tick **Use Hamlib**, Rig
 **Hamlib NET rigctl**, Device `127.0.0.1:4532`; for fldigi to key the radio,
@@ -374,6 +394,9 @@ your sound card interface.
 - **Top row:** Start/Stop, ⚙ Settings, the Log checkbox, the HR-50 switch
   (green when on), and dots for `rigctld` and the HR-50: green when connected,
   red when not answering, amber while the HR-50 switch is off.
+- **Settings on a small screen** (such as an 11" laptop): the settings scroll
+  (scroll bar or mouse wheel), and the Defaults, Cancel and Save buttons stay
+  at the bottom, always in view.
 - **Frequency**, in Arial 24 bold.
 - **Radio** on the left and **Amplifier** with **Amp tuning** under it on the right,
   the same width.
@@ -626,8 +649,8 @@ about five minutes.
 Delete the `stentor` folder, remove the `stentor` alias from `~/.zshrc` if you
 added one, and delete
 `~/Applications/Stentor.app` (macOS) or
-`~/.local/share/applications/stentor.desktop` and
-`~/.local/share/icons/stentor.png` (Linux).
+`~/.local/share/applications/stentor.desktop` and the `stentor.png` files in
+`~/.local/share/icons/hicolor/*/apps/` (Linux).
 Hamlib can be removed with `brew uninstall hamlib`.
 
 ## License

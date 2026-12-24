@@ -1466,12 +1466,15 @@ class SettingsDialog:
 
 def main():
     root = tk.Tk(className="Stentor")  # matches the Linux launcher's StartupWMClass
-    icon = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stentor_icon.png")
-    if os.path.exists(icon):
-        try:
-            root.iconphoto(True, tk.PhotoImage(file=icon))
-        except tk.TclError:
-            pass  # a Tk without PNG support: no window icon
+    icons = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icons", "linux")
+    try:  # several sizes: the window manager picks the one that fits
+        images = [tk.PhotoImage(file=os.path.join(icons, "%dx%d.png" % (s, s)))
+                  for s in (256, 64, 48, 32, 16)
+                  if os.path.exists(os.path.join(icons, "%dx%d.png" % (s, s)))]
+        if images:
+            root.iconphoto(True, *images)
+    except tk.TclError:
+        pass  # a Tk without PNG support: no window icon
     app = App(root)
     try:
         root.mainloop()
